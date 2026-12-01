@@ -13,6 +13,7 @@
 // by hand, in the recorded events' shapes, and keeps what 1.0.114 doesn't send but its documentation does:
 // assistant.usage events, with their tokens. 1.0.114 names the model in model.call_start and
 // session.auto_mode_resolved instead, and reports no tokens.
+import { ShellCommand } from './shell-command.ts';
 import type { SkillDirectories } from './skill-directories.ts';
 
 export type ReadVia = 'read' | 'skill-tool' | 'shell';
@@ -78,23 +79,6 @@ interface ToolCall {
 // ---------------------------------------------------------------------------------------------------------------------
 // Skill files: the files in the skill directories a parser is given, which skill-directories.ts recognises
 
-// the commands that print a file's contents; sed only with -n, which prints the lines it selects
-const READERS = new Set([ 'cat', 'head', 'tail', 'less', 'more', 'bat' ]);
-
-function readsContents(segment: string): boolean {
-    const words = segment.trim().split(/\s+/).filter(word => ! /^\w+=/.test(word));
-    const [ command, ...args ] = words;
-    return READERS.has(command) || (command === 'sed' && args.includes('-n') && ! args.some(arg => /^-i/.test(arg)));
-}
-
-/**
- * The skill files a shell command reads the contents of, with `cat`, `head`, `tail`, `less`, `more`, `bat` or
- * `sed -n`. Listing or testing a file, with `ls`, `find` or `test -f`, doesn't read it, and neither does a glob.
- */
-export function skillFilesIn(command: string, skills: SkillDirectories): string[] {
-    return command.split(/&&|\|\||[;|\n]/).filter(readsContents).flatMap(segment => skills.filesIn(segment));
-}
-
 function pathsOf(input: Record<string, unknown>): string[] {
     const paths: unknown[] = [ input.path, input.file_path, ...(Array.isArray(input.paths) ? input.paths : []) ];
     if (Array.isArray(input.operations)) {
@@ -115,7 +99,7 @@ function skillReadsOf(call: ToolCall, tools: { read: string[], shell: string[], 
         return pathsOf(call.input).flatMap(path => skills.fileIn(path) ?? []).map(file => ({ file, via: 'read' }));
     }
     if (tools.shell.includes(call.name) && typeof call.input.command === 'string') {
-        return skillFilesIn(call.input.command, skills).map(file => ({ file, via: 'shell' }));
+        return skills.filesReadBy(ShellCommand.parse(call.input.command), text(call.input.cwd)).map(file => ({ file, via: 'shell' }));
     }
     return [];
 }
@@ -174,7 +158,7 @@ function kiroSkillReads(call: Update, disclosed: string | undefined, skills: Ski
         return pathsOf(input).flatMap(path => skills.fileIn(path) ?? []).map(file => ({ file, via: 'read' as const }));
     }
     if (call.kind === 'execute' && typeof input.command === 'string') {
-        return skillFilesIn(input.command, skills).map(file => ({ file, via: 'shell' as const }));
+        return skills.filesReadBy(ShellCommand.parse(input.command), text(input.cwd)).map(file => ({ file, via: 'shell' as const }));
     }
     return [];
 }

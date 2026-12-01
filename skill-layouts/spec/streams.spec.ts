@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { harnessSkillDirectories } from '../src/harness-skills.ts';
-import { parseCopilotStream, parseKiroStream, skillFilesIn } from '../src/streams.ts';
+import { parseCopilotStream, parseKiroStream } from '../src/streams.ts';
 
 const skills = harnessSkillDirectories();
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name), 'utf8');
@@ -33,35 +33,32 @@ describe('streams', () => {
         });
     });
 
-    describe('skillFilesIn a shell command', () => {
-        it.each([
-            [ 'cat .kiro/skills/serenity-js-screenplay/SKILL.md .kiro/skills/serenity-js-screenplay/tasks.md | head', [ 'serenity-js-screenplay/SKILL.md', 'serenity-js-screenplay/tasks.md' ] ],
-            [ 'head -50 .claude/skills/serenity-js-writing-tasks/SKILL.md',                                      [ 'serenity-js-writing-tasks/SKILL.md' ] ],
-            [ 'tail -n 20 .claude/skills/serenity-js-writing-tasks/SKILL.md',                                    [ 'serenity-js-writing-tasks/SKILL.md' ] ],
-            [ 'less .claude/skills/serenity-js-writing-tasks/SKILL.md',                                          [ 'serenity-js-writing-tasks/SKILL.md' ] ],
-            [ 'more .claude/skills/serenity-js-writing-tasks/SKILL.md',                                          [ 'serenity-js-writing-tasks/SKILL.md' ] ],
-            [ 'bat .claude/skills/serenity-js-writing-tasks/SKILL.md',                                           [ 'serenity-js-writing-tasks/SKILL.md' ] ],
-            [ "sed -n '1,80p' node_modules/@serenity-js/core/skills/serenity-js-writing-questions/SKILL.md",     [ 'serenity-js-writing-questions/SKILL.md' ] ],
-            [ 'cd /runs/x && cat .kiro/skills/serenity-js-screenplay/tasks.md',                                  [ 'serenity-js-screenplay/tasks.md' ] ],
-        ])('finds the skill files that %s reads', (command, expected) => {
-            expect(skillFilesIn(command, skills)).toEqual(expected);
-        });
-
-        it.each([
-            'ls .kiro/skills/serenity-js-screenplay/tasks.md',
-            'find .kiro/skills -name tasks.md -path "*/serenity-js-screenplay/tasks.md"',
-            'test -f .kiro/skills/serenity-js-screenplay/tasks.md && echo yes',
-            '[ -e .kiro/skills/serenity-js-screenplay/tasks.md ]',
-            'wc -l .kiro/skills/serenity-js-screenplay/tasks.md',
-            "sed -i 's/a/b/' .kiro/skills/serenity-js-screenplay/tasks.md",
-            'echo .kiro/skills/serenity-js-screenplay/tasks.md',
-            'ls .kiro/skills/serenity-js-screenplay && cat .kiro/skills/*/SKILL.md',
-        ])("finds none in %s, which doesn't read the file's contents", command => {
-            expect(skillFilesIn(command, skills)).toEqual([]);
-        });
-    });
-
     describe('parseKiroStream', () => {
+
+        describe('when the agent reads skill files after cd-ing into their directory, as runs of the regression check at 9da96e5 do', () => {
+            const reads = (name: string) => parseKiroStream(fixture(name), skills).skillReads.map(read => `${ read.file } (${ read.via })`);
+
+            it('counts the files read relative to the directory, alongside those read by their whole path, in 50c40dc7', () => {
+                expect(reads('kiro-v3.regression-50c40dc7.jsonl')).toEqual([
+                    'serenity-js-screenplay/references/changing-existing-code.md (shell)',
+                    'serenity-js-screenplay/references/tasks.md (shell)',
+                    'serenity-js-screenplay/references/changing-existing-code.md (shell)',
+                    'serenity-js-screenplay/references/questions.md (shell)',
+                ]);
+            });
+
+            it('counts every file of each reading command, after an absolute cd, in bb2fe3cf', () => {
+                expect(reads('kiro-v3.regression-bb2fe3cf.jsonl')).toEqual([
+                    'serenity-js-screenplay/references/changing-existing-code.md (shell)',
+                    'serenity-js-screenplay/references/interactions-and-abilities.md (shell)',
+                    'serenity-js-screenplay/references/tasks.md (shell)',
+                    'serenity-js-screenplay/references/interactions-and-abilities.md (shell)',
+                    'serenity-js-screenplay/references/changing-existing-code.md (shell)',
+                    'serenity-js-screenplay/references/tasks.md (shell)',
+                    'serenity-js-screenplay/references/questions.md (shell)',
+                ]);
+            });
+        });
         // the pilot's streams, of layout B with request 4, and of layout None with request 1, trimmed
         const layoutB = parseKiroStream(fixture('kiro-v3.pilot-8e3a4613.jsonl'), skills);
         const none = parseKiroStream(fixture('kiro-v3.pilot-6a069239.jsonl'), skills);
