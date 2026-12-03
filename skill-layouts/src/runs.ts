@@ -15,7 +15,7 @@ import { readConfig } from './records.ts';
 import { promptFor, type Request, type Requests } from './requests.ts';
 import { Results, type RunFiles, runFiles, writeJson } from './results.ts';
 import { type Agent, AGENTS, type Blinding, type PlannedRun, reviewPacket, type RunKey } from './review.ts';
-import { checksSandboxFor, SANDBOX_EXEC, sandboxPathsOf } from './sandbox.ts';
+import { checksSandboxFor, SANDBOX_EXEC, SANDBOX_VARIABLES, type SandboxPaths, sandboxPathsOf } from './sandbox.ts';
 import type { AutoMode, SkillRead, Tokens } from './streams.ts';
 import { Work } from './work.ts';
 
@@ -164,9 +164,20 @@ export function environmentNames(env: Record<string, string>): string[] {
     return Object.keys(env).sort();
 }
 
-/** The environment of the harness's tsc and npm test in a run's directory: the basics, without any credentials. */
-export function testEnvironment(env: NodeJS.ProcessEnv, directory: string): Record<string, string> {
-    return { ...basicsOf(env), ...NO_PROXY, ...jobDirectoriesOf(directory) };
+/**
+ * The environment of the harness's tsc and npm test in a run's directory: the basics, without any credentials, and the
+ * directories the project's code reads and writes, by environment variable, each in the run's directory: JOBS_DIR and
+ * RESULTS_DIR, unless a specs directory's project names its own.
+ */
+export function testEnvironment(env: NodeJS.ProcessEnv, directory: string, directories?: Record<string, string>): Record<string, string> {
+    const reserved = Object.keys(directories ?? {}).find(isReservedVariable);
+    if (reserved !== undefined) {
+        throw new Error(`a project's directories can't be named ${ reserved }, which the harness's checks and their sandbox rely on`);
+    }
+    const projectDirectories = directories
+        ? Object.fromEntries(Object.entries(directories).map(([ variable, path ]) => [ variable, join(directory, path) ]))
+        : jobDirectoriesOf(directory);
+    return { ...basicsOf(env), ...NO_PROXY, ...projectDirectories };
 }
 
 /**
@@ -192,6 +203,25 @@ export function emptyJobDirectories(directory: string): void {
 
 /** The local API server is reached directly, never through a proxy the environment, or a sandbox, may name. */
 const NO_PROXY = { NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
+
+/**
+ * Whether `name` is a variable the harness's checks, or their sandbox, rely on, which a project's directory can't be
+ * named, since it would replace it: the basics, the locale, the proxies, and npm's configuration, its cache included,
+ * which the sandbox reads.
+ */
+export function isReservedVariable(name: string): boolean {
+    return [ ...ENVIRONMENT_BASICS, ...Object.keys(NO_PROXY), ...SANDBOX_VARIABLES ].includes(name) || name.startsWith('LC_') || /^npm_config_/i.test(name);
+}
+
+/**
+ * The environment of one of the harness's checks in `directory`, and the paths of its sandbox. They come from the
+ * host's environment, `env`, never from the checks' own, so that nothing the checks' environment holds can move the
+ * home the sandbox protects. They're the host's values of the variables the checks get, HOME and TMPDIR, so npm's
+ * cache is the one in HOME that the checks' npm uses.
+ */
+export function checksProcessOf(env: NodeJS.ProcessEnv, directory: string, directories?: Record<string, string>): { environment: Record<string, string>, paths: SandboxPaths } {
+    return { environment: testEnvironment(env, directory, directories), paths: sandboxPathsOf(basicsOf(env), directory) };
+}
 
 /**
  * The environment of an agent's run in `directory`: the basics, with the run's HOME instead of the user's, the run's
@@ -384,6 +414,8 @@ export interface CheckOptions {
     unsandboxed?: boolean;
     /** The sandbox-exec to run the checks under; another only in the specs, to stand in for its refusal */
     sandboxExec?: string;
+    /** The directories the project's code reads and writes, by environment variable; JOBS_DIR and RESULTS_DIR without them */
+    directories?: Record<string, string>;
 }
 
 /**
@@ -391,12 +423,12 @@ export interface CheckOptions {
  * Throws CommandDidNotStart when the command couldn't start: a spawn error, such as ENOENT or EACCES, or sandbox-exec's
  * refusal. A command its timeout stopped returns a failure, whose log says it timed out.
  */
-export function resultOf(command: string, args: string[], cwd: string, logFile: string, timeoutMinutes: number, { env = process.env, unsandboxed = false, sandboxExec = SANDBOX_EXEC }: CheckOptions = {}): CommandResult {
-    const environment = testEnvironment(env, cwd);
+export function resultOf(command: string, args: string[], cwd: string, logFile: string, timeoutMinutes: number, { env = process.env, unsandboxed = false, sandboxExec = SANDBOX_EXEC, directories }: CheckOptions = {}): CommandResult {
+    const { environment, paths } = checksProcessOf(env, cwd, directories);
     const isSandboxed = ! unsandboxed;
     const done = complete(command, args, {
         cwd, env: environment, timeoutMs: timeoutMinutes * 60_000, maxBuffer: 64 * 1024 * 1024,
-        ...(isSandboxed ? { sandbox: { checks: checksSandboxFor(process.platform, { executable: sandboxExec }), paths: sandboxPathsOf(environment, cwd) } } : {}),
+        ...(isSandboxed ? { sandbox: { checks: checksSandboxFor(process.platform, { executable: sandboxExec }), paths } } : {}),
     });
     // a command killed by its timeout ran, and failed; that's the run's to answer for
     if (done.timedOut) {

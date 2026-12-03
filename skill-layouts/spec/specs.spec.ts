@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -197,6 +197,41 @@ describe('a specs directory', () => {
                 'projects/greeter/project.json: template.commit is missing',
                 'projects/greeter/project.json: directories.VISITORS_DIR is 1, not a string',
             ] ],
+            [ "project.json's paths aren't inside the project", () => editJson('projects/greeter/project.json', json => {
+                json.directories = { SHARED_DIR: '../shared', ROOT_DIR: '.', ABSOLUTE_DIR: '/tmp/visitors', EMPTY_DIR: '' };
+                json.replacements = [ { file: '../package.json', text: 'a', with: 'b' }, { file: 'src/../../outside.ts', text: 'a', with: 'b' } ];
+            }), [
+                "projects/greeter/project.json: replacements[0].file is ../package.json, which isn't a path inside the project",
+                "projects/greeter/project.json: replacements[1].file is src/../../outside.ts, which isn't a path inside the project",
+                "projects/greeter/project.json: directories.SHARED_DIR is ../shared, which isn't a path inside the project",
+                'projects/greeter/project.json: directories.ROOT_DIR is ., which is the project itself, not a directory inside it',
+                "projects/greeter/project.json: directories.ABSOLUTE_DIR is /tmp/visitors, which isn't a path inside the project",
+                'projects/greeter/project.json: directories.EMPTY_DIR is "", which is the project itself, not a directory inside it',
+            ] ],
+            [ "project.json's directories are variables the harness's checks rely on", () => editJson('projects/greeter/project.json', json => {
+                json.directories = { HOME: 'home', PATH: 'bin', TMPDIR: 'tmp', npm_config_cache: 'cache', NPM_CONFIG_USERCONFIG: 'rc', LC_ALL: 'locale', NO_PROXY: 'proxy', 'NOT A NAME': 'x' };
+            }), [
+                "projects/greeter/project.json: directories.HOME names HOME, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.PATH names PATH, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.TMPDIR names TMPDIR, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.npm_config_cache names npm_config_cache, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.NPM_CONFIG_USERCONFIG names NPM_CONFIG_USERCONFIG, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.LC_ALL names LC_ALL, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.NO_PROXY names NO_PROXY, which the harness's checks and their sandbox rely on",
+                "projects/greeter/project.json: directories.NOT A NAME isn't an environment variable's name: letters, digits and _, not starting with a digit",
+            ] ],
+            [ "a replacement's text is empty", () => editJson('projects/greeter/project.json', json => {
+                json.replacements = [ { file: 'package.json', text: '', with: 'b' } ];
+            }), [
+                'projects/greeter/project.json: replacements[0].text is empty, which would match everywhere',
+            ] ],
+            [ 'a case or a project has a symbolic link in it', () => {
+                symlinkSync('/etc', path('cases/greet-a-visitor/expected/secrets'));
+                symlinkSync('../../../outside', path('projects/greeter/fixture/escape'));
+            }, [
+                'cases/greet-a-visitor/expected/secrets is a symbolic link, which a specs directory may not have',
+                'projects/greeter/fixture/escape is a symbolic link, which a specs directory may not have',
+            ] ],
             [ 'a project has no project.json', () => rmSync(path('projects/greeter/project.json')), [
                 'projects/greeter/project.json is missing',
             ] ],
@@ -298,7 +333,7 @@ describe('a specs directory', () => {
         it('takes the specs directory, and nothing else: no results, template or checkout', () => {
             expect(parseArguments([ '--validate', '--specs', 'specs' ], '/work')).toMatchObject({ validateOnly: true, specs: '/work/specs' });
             expect(() => parseArguments([ '--validate' ], '/work')).toThrow('--validate and --specs <dir> go together');
-            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow('--validate and --specs <dir> go together');
+            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow('--specs <dir> goes with --validate, or with --check-references');
             expect(() => parseArguments([ '--validate', '--specs', 'specs', '--pilot' ], '/work')).toThrow(/usage/);
         });
 

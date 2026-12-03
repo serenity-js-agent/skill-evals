@@ -4,12 +4,16 @@
 // rules/<rule>/ is a rule, as rules.ts reads it. Specs.read loads one, and validate says everything that's wrong with
 // it, each problem with its file, without a template, a checkout or the network.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 
+import type { ApiServerUrls } from './api-server.ts';
 import { type Api, APIS } from './outcome.ts';
 import { aString, type Check, entriesOf, expecting, listOf, oneOf, onlyFields, parseJson, problemsIn } from './records.ts';
 import { madeWrong, markersIn, referenceFilesOf } from './references.ts';
+import { fillInUrls } from './requests.ts';
 import { type DirectoryDiff, type Entries, entryProblems, isDirectory, isFile, Rule, SKILL_FILE } from './rules.ts';
+import { isReservedVariable } from './runs.ts';
+import { isVariableName, projectPathProblem } from './working-copy-paths.ts';
 
 /** cases/<case>/case.json. The prompt is cases/<case>/prompt.md, and the reference solution is cases/<case>/expected/ */
 export interface CaseDefinition {
@@ -144,26 +148,107 @@ export class Project {
             problems.push(`${ shown }/project.json ${ existsSync(file) ? 'is a directory, not a file' : 'is missing' }`);
             return undefined;
         }
-        const definition = readJson<ProjectDefinition>(file, `${ shown }/project.json`, PROJECT, problems);
+        const read = readJson<ProjectDefinition>(file, `${ shown }/project.json`, PROJECT, problems);
+        const pathProblems = read ? Project.pathProblems(read, `${ shown }/project.json`) : [];
+        problems.push(...pathProblems);
+        const definition = pathProblems.length === 0 ? read : undefined;
         const fixture = join(directory, 'fixture');
-        return definition ? new Project(name, definition, isDirectory(fixture) ? fixture : undefined) : undefined;
+        return definition ? new Project(name, shown, definition, isDirectory(fixture) ? fixture : undefined) : undefined;
+    }
+
+    /**
+     * What's wrong with the paths and variables the project names, which the harness writes, deletes and sets outside
+     * the checks' sandbox: each path must be inside the project, and each directory's variable one the checks don't
+     * rely on
+     */
+    private static pathProblems(definition: ProjectDefinition, file: string): string[] {
+        const shownPath = (path: string) => path === '' ? '""' : path;
+        const pathProblem = (field: string, path: string, kind: string) => ({
+            outside: [ `${ file }: ${ field } is ${ shownPath(path) }, which isn't a path inside the project` ],
+            itself: [ `${ file }: ${ field } is ${ shownPath(path) }, which is the project itself, not a ${ kind } inside it` ],
+            none: [],
+        })[projectPathProblem(path) ?? 'none'];
+        return [
+            ...(definition.replacements ?? []).flatMap((replacement, index) => [
+                ...(replacement.text === '' ? [ `${ file }: replacements[${ index }].text is empty, which would match everywhere` ] : []),
+                ...pathProblem(`replacements[${ index }].file`, replacement.file, 'file'),
+            ]),
+            ...Object.entries(definition.directories ?? {}).flatMap(([ variable, path ]) => {
+                if (! isVariableName(variable)) {
+                    return [ `${ file }: directories.${ variable } isn't an environment variable's name: letters, digits and _, not starting with a digit` ];
+                }
+                if (isReservedVariable(variable)) {
+                    return [ `${ file }: directories.${ variable } names ${ variable }, which the harness's checks and their sandbox rely on` ];
+                }
+                return pathProblem(`directories.${ variable }`, path, 'directory');
+            }),
+        ];
     }
 
     readonly name: string;
+    /** Its path in the specs directory, as problems name it */
+    readonly shown: string;
     readonly definition: ProjectDefinition;
     /** The directory copied over the template, when there is one */
     readonly fixture: string | undefined;
 
-    private constructor(name: string, definition: ProjectDefinition, fixture: string | undefined) {
+    private constructor(name: string, shown: string, definition: ProjectDefinition, fixture: string | undefined) {
         this.name = name;
+        this.shown = shown;
         this.definition = definition;
         this.fixture = fixture;
+    }
+
+    /**
+     * `content`, the file at `file` in the project, with the replacements of that file made, each wherever its text
+     * is, with the local API server's URLs filled in. It refuses a file without a replacement's text, which would leave
+     * the project as the template has it, such as calling a public API.
+     */
+    replaced(file: string, content: string, urls: ApiServerUrls): string {
+        return (this.definition.replacements ?? []).reduce((replaced, { file: path, text, with: replacement }, index) => {
+            if (path !== file) {
+                return replaced;
+            }
+            if (! replaced.includes(text)) {
+                throw new Error(`${ this.shown }/project.json: replacements[${ index }]'s text, ${ text }, isn't in ${ file }`);
+            }
+            return replaced.replaceAll(text, fillInUrls(replacement, urls));
+        }, content);
     }
 }
 
 const CASE_ENTRIES: Entries = { 'prompt.md': 'file', 'case.json': 'file', expected: 'directory' };
 
 const TOP_LEVEL = [ 'cases', 'rules', 'projects' ] as const;
+
+/**
+ * Every symbolic link under `cases/` and `projects/`, each as a problem naming its path. The harness copies and reads
+ * those trees, and writes over them, outside the checks' sandbox, so a link in one could read or write a file outside
+ * the specs directory. Refusing them keeps the trees to real files and directories, whatever a link points at.
+ */
+function linkProblems(directory: string): string[] {
+    const links: string[] = [];
+    const walk = (location: string): void => {
+        for (const entry of readdirSync(location, { withFileTypes: true })) {
+            if (entry.name.startsWith('.')) {
+                continue;
+            }
+            const path = join(location, entry.name);
+            if (entry.isSymbolicLink()) {
+                links.push(`${ relative(directory, path).split(sep).join('/') } is a symbolic link, which a specs directory may not have`);
+            }
+            else if (entry.isDirectory()) {
+                walk(path);
+            }
+        }
+    };
+    for (const top of [ 'cases', 'projects' ] as const) {
+        if (isDirectory(join(directory, top))) {
+            walk(join(directory, top));
+        }
+    }
+    return links.sort();
+}
 
 /** A specs directory, with everything wrong with it. */
 export class Specs {
@@ -198,6 +283,7 @@ export class Specs {
             return rule;
         });
         problems.push(...[ ...cases.values() ].flatMap(each => each.referenceProblems(new Set(names('projects')), new Set(names('rules')))));
+        problems.push(...linkProblems(directory));
         return new Specs(directory, cases, projects, rules, problems, diff);
     }
 
