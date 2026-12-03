@@ -225,6 +225,11 @@ describe('a specs directory', () => {
             }), [
                 'projects/greeter/project.json: replacements[0].text is empty, which would match everywhere',
             ] ],
+            [ "the template commit isn't a SHA", () => editJson('projects/greeter/project.json', json => {
+                (json.template as Record<string, unknown>).commit = '--output=/tmp/x';
+            }), [
+                'projects/greeter/project.json: template.commit is "--output=/tmp/x", not a commit SHA, as hexadecimal',
+            ] ],
             [ 'a case or a project has a symbolic link in it', () => {
                 symlinkSync('/etc', path('cases/greet-a-visitor/expected/secrets'));
                 symlinkSync('../../../outside', path('projects/greeter/fixture/escape'));
@@ -333,7 +338,7 @@ describe('a specs directory', () => {
         it('takes the specs directory, and nothing else: no results, template or checkout', () => {
             expect(parseArguments([ '--validate', '--specs', 'specs' ], '/work')).toMatchObject({ validateOnly: true, specs: '/work/specs' });
             expect(() => parseArguments([ '--validate' ], '/work')).toThrow('--validate and --specs <dir> go together');
-            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow('--specs <dir> goes with --validate, or with --check-references');
+            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow('--specs <dir> goes with --validate, --check-references or --replay');
             expect(() => parseArguments([ '--validate', '--specs', 'specs', '--pilot' ], '/work')).toThrow(/usage/);
         });
 

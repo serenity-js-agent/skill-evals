@@ -62,6 +62,8 @@ describe('the files the harness reads', () => {
             [ 'a layout that is not one', { ...kiroRun, layout: 'd' }, '[0].layout is "d", not one of none, a, b, c' ],
             [ 'a missing request', { ...kiroRun, request: undefined }, '[0].request is missing' ],
             [ 'a repeat that is not a whole number', { ...kiroRun, repeat: '1' }, '[0].repeat is "1", not a whole number, 1 or more' ],
+            // the harness names a directory it builds and deletes after a run's id, so an id that isn't a name of its own could escape it
+            [ 'an id that could leave the directory named after it', { ...kiroRun, id: '../../escape' }, '[0].id is "../../escape", not a name of its own, without a path separator' ],
         ])('names the field and the file for %s', (_, run, problem) => {
             const file = write('mapping.json', [ run ]);
 
@@ -160,7 +162,7 @@ describe('the files the harness reads', () => {
             expect(readConditions(file)).toEqual({ shared, agents: { kiro: { model: 'claude-sonnet-5.5', version: 'kiro-cli 3.5.0' } } });
         });
 
-        it('reads those of earlier versions of the harness: without fixtures, as the recorded rounds have, without the local API server, or without agents', () => {
+        it('reads those of earlier versions of the harness: with an abbreviated commit, without fixtures, as the recorded rounds have, without the local API server, or without agents', () => {
             const { fixtures: _fixtures, ...withoutFixtures } = shared;
 
             expect(readConditions(write('conditions.json', { shared: withoutFixtures, agents: {} }))).toEqual({ shared: withoutFixtures, agents: {} });
@@ -174,6 +176,9 @@ describe('the files the harness reads', () => {
             [ 'a template that is not an object', { shared: { ...shared, template: 'abc' } }, 'shared.template is "abc", not an object' ],
             [ 'a port that is not one', { shared: { ...shared, apiServer: { port: '4170' } } }, 'shared.apiServer.port is "4170", not a port, 1 to 65535' ],
             [ "an agent's conditions without a version", { shared, agents: { kiro: { model: 'claude-sonnet-5.5' } } }, 'agents.kiro.version is missing' ],
+            // the commit is the tree-ish of a git archive, and an option in its place would write where the option says
+            [ 'a template commit that is an option rather than a SHA', { shared: { ...shared, template: { commit: '--output=/tmp/anywhere' } } }, 'shared.template.commit is "--output=/tmp/anywhere", not a commit SHA, as hexadecimal' ],
+            [ 'a serenity-js commit that is not a SHA', { shared: { ...shared, serenityJs: { commit: 'HEAD' } } }, 'shared.serenityJs.commit is "HEAD", not a commit SHA, as hexadecimal' ],
         ])('names the field and the file for %s', (_, content, problem) => {
             const file = write('conditions.json', content);
 

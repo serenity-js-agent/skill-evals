@@ -8,7 +8,7 @@ import { join, relative, sep } from 'node:path';
 
 import type { ApiServerUrls } from './api-server.ts';
 import { type Api, APIS } from './outcome.ts';
-import { aString, type Check, entriesOf, expecting, listOf, oneOf, onlyFields, parseJson, problemsIn } from './records.ts';
+import { aCommit, aString, type Check, entriesOf, expecting, listOf, oneOf, onlyFields, parseJson, problemsIn } from './records.ts';
 import { madeWrong, markersIn, referenceFilesOf } from './references.ts';
 import { fillInUrls } from './requests.ts';
 import { type DirectoryDiff, type Entries, entryProblems, isDirectory, isFile, Rule, SKILL_FILE } from './rules.ts';
@@ -59,7 +59,7 @@ const CASE = onlyFields({
 });
 
 const PROJECT = onlyFields(
-    { template: onlyFields({ repository: aString, commit: aString }) },
+    { template: onlyFields({ repository: aString, commit: aCommit }) },
     {
         replacements: listOf(onlyFields({ file: aString, text: aString, with: aString })),
         directories: entriesOf(aString),

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { adapterOf, type AgentHomes, credentialProblems, otherProblems, prepareAgentHomes } from './agents/index.ts';
 import { type ApiServer, type ApiServerUrls, localServerDown, serverRequestsOf, withApiServer } from './api-server.ts';
 import { complete, type Finished, run, runBuffer, spawnWithTimeout } from './child-processes.ts';
-import { type Check, checkConventions, type ProjectFiles, type SourceFile } from './conventions.ts';
+import { type ChangedFile, type Check, checkConventions, type ProjectFiles, type SourceFile } from './conventions.ts';
 import { harnessSkillDirectories } from './harness-skills.ts';
 import { evalRoot, type Layout, LAYOUTS } from './layouts.ts';
 import { type LoadingScore, scoreLoading, scoreReads } from './loading.ts';
@@ -297,16 +297,22 @@ export function projectFilesOf(directory: string): ProjectFiles {
  * project's files before and after the run.
  */
 export function checksOf(directory: string, diff: string): Check[] {
-    const changedFiles = [ ...addedLinesOf(diff) ]
+    return checkConventions(changedFilesOf(directory, diff), projectFilesOf(directory));
+}
+
+/** The files a run's diff added lines to, as they are in its working copy, with the lines it added. */
+export function changedFilesOf(directory: string, diff: string): ChangedFile[] {
+    return [ ...addedLinesOf(diff) ]
         .filter(([ path ]) => existsSync(join(directory, path)))
         .map(([ path, addedLines ]) => ({ path, content: readFileSync(join(directory, path), 'utf8'), addedLines }));
-    return checkConventions(changedFiles, projectFilesOf(directory));
 }
 
 // what the harness installed, or the tests wrote, rather than what the agent changed; skills-lock.json and the skill
 // directories would give the layout away to the reviewer. As the adapters declare them, they're the agents' own
 // directories, such as .kiro, whole, and the skill directories the agents read outside them, such as .github/skills
 const AGENT_DIRECTORIES = AGENTS.flatMap(agent => adapterOf(agent).skills.agentDirectories);
+/** What the project's tests write, and its code's directories, rather than what the agent changed */
+export const PROJECT_EXCLUSIONS = [ 'reports/', 'target/', `${ JOBS_DIRECTORY }/`, `${ RESULTS_DIRECTORY }/` ];
 const NOT_THE_AGENTS_CHANGES = [
     'node_modules/',
     ...new Set([
@@ -315,7 +321,7 @@ const NOT_THE_AGENTS_CHANGES = [
             .filter(read => ! AGENT_DIRECTORIES.some(directory => read.startsWith(`${ directory }/`)))
             .map(read => `${ read }/`),
     ]),
-    'skills-lock.json', 'package-lock.json', 'reports/', 'target/', `${ JOBS_DIRECTORY }/`, `${ RESULTS_DIRECTORY }/`,
+    'skills-lock.json', 'package-lock.json', ...PROJECT_EXCLUSIONS,
 ];
 
 /** Points the test script in a run's package.json at a local API server, keeping the file's formatting. */
@@ -344,6 +350,13 @@ export function startRun(run: PlannedRun, request: Request, project: string, wor
 }
 
 /**
+ * A run's saved diff that doesn't apply to the project it's rebuilt over, which is the run's own history rather than a
+ * failure of the harness: --rescore-checks reports it, and the migration check counts the run as incomparable. Every
+ * other failure of a rebuild, such as a template commit that isn't in the clone, is the harness's to stop for.
+ */
+export class DiffDidNotApply extends Error {}
+
+/**
  * Rebuilds a run's working copy where it's gone: the template at the commit the run started from, with the request's
  * fixture, committed, as startRun commits them, and the TypeScript files of the run's saved diff applied. The patterns
  * only read TypeScript files, and the harness's own changes, such as the test script's URL, are in package.json.
@@ -368,8 +381,14 @@ export function rebuildWorkingCopy(directory: string, { template, commit, fixtur
         runBuffer('git', [ 'apply', '--include=*.ts', patch ], { cwd: directory, stdio: 'pipe' });
     }
     catch (error) {
+        // only git's own refusal of the patch, which it reports by exiting non-zero; a process stopped by a signal, or
+        // output that overran the buffer, says nothing about the diff, so it's the harness's to stop for
+        const { status, signal } = error as { status?: number | null, signal?: string | null };
+        if (signal || typeof status !== 'number') {
+            throw error;
+        }
         const reason = String((error as { stderr?: Buffer }).stderr ?? '').trim().split('\n')[0];
-        throw new Error(`its diff doesn't apply to the template at ${ commit }${ fixture ? ` with the ${ fixture } fixture` : '' }: ${ reason }`);
+        throw new DiffDidNotApply(`its diff doesn't apply to the template at ${ commit }${ fixture ? ` with the ${ fixture } fixture` : '' }: ${ reason }`);
     }
 }
 

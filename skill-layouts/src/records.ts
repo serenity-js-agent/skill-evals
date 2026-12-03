@@ -8,6 +8,7 @@ import type { Conditions } from './conditions.ts';
 import { LAYOUTS } from './layouts.ts';
 import { type Agent, AGENTS, type PlannedRun, type ReviewScores } from './review.ts';
 import type { Config, RunRecord } from './runs.ts';
+import { isSafeName } from './working-copy-paths.ts';
 
 /** Checks a value, at a path in a file, and throws, naming both, when it isn't what the harness expects. */
 export type Check = (value: unknown, path: string, file: string) => void;
@@ -150,7 +151,22 @@ function read<T>(file: string, check: Check): T {
     return validated<T>(parseJson(readFileSync(file, 'utf8'), file), check, file);
 }
 
-const PLAN = listOf(fields({ id: aString, agent: oneOf(AGENTS), layout: oneOf(LAYOUTS), request: aString, repeat: aRepeat }));
+/**
+ * A commit, as the files the harness reads name one: hexadecimal, and nothing else. That's what keeps it out of the
+ * syntax a command would read it as something other than an object: no `-` to make it an option, which
+ * `git archive --output=<file>` would answer by truncating that file before failing, and no `:`, `..` or `@{` to make
+ * it a path or another revision. It takes any length, since how far a commit is abbreviated says nothing about that,
+ * and the files the harness reads include conditions.json of rounds recorded before it pinned full ones.
+ */
+export const aCommit = expecting('a commit SHA, as hexadecimal', value => typeof value === 'string' && /^[0-9a-f]+$/.test(value));
+
+/**
+ * A name of its own, which the harness joins onto a directory it builds and deletes, such as a run's id. Without this,
+ * an id of `../..` would reach a recursive delete outside the harness's work directory.
+ */
+const aName = expecting('a name of its own, without a path separator', value => typeof value === 'string' && isSafeName(value));
+
+const PLAN = listOf(fields({ id: aName, agent: oneOf(AGENTS), layout: oneOf(LAYOUTS), request: aString, repeat: aRepeat }));
 
 const OUTCOMES = [ 'correct', 'incorrect', 'network-failure', 'agent-failure' ] as const;
 const VERDICTS = [ 'pass', 'fail', 'n/a' ] as const;
@@ -193,8 +209,8 @@ const SCORES = entriesOf(entriesOf(aString));
 // every field is optional, and checked when it's there: the recorded rounds have no shared.fixtures, results from
 // before the local API server have no shared.apiServer, and some from before agents were recorded have no agents
 const CONDITIONS = fields({ shared: fields({}, {
-    template: fields({ commit: aString }),
-    serenityJs: fields({ commit: aString }),
+    template: fields({ commit: aCommit }),
+    serenityJs: fields({ commit: aCommit }),
     requests: aString,
     skills: entriesOf(aString),
     lockfiles: entriesOf(aString),
@@ -206,7 +222,7 @@ const CONDITIONS = fields({ shared: fields({}, {
 
 const CONFIG = fields({
     models: fields(Object.fromEntries(AGENTS.map(agent => [ agent, aString ]))),
-    template: fields({ commit: aString }),
+    template: fields({ commit: aCommit }),
     apiServer: fields({ port: aPort }),
     judge: fields({ agent: oneOf(AGENTS), model: aString }),
     runTimeoutMinutes: minutes,
