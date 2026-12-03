@@ -66,7 +66,25 @@ describe('a specs directory', () => {
                 'rules/strict-equality/n-a/compares-nothing.ts: n/a',
                 'rules/strict-equality/n-a/follows-the-file: n/a',
             ]);
-            expect(specs.rules.get('descriptive-names')!.examples.map(example => example.expected)).toEqual([ Verdict.pass, Verdict.fail ]);
+            expect(specs.rules.get('descriptive-names')!.examples.map(example => example.expected)).toEqual([ Verdict.pass, Verdict.fail, Verdict.notApplicable ]);
+        });
+
+        it('gives the judge each rule as its README has it: its name, its title and its text', () => {
+            expect(specs.rules.get('descriptive-names')!.judgeRule()).toEqual({
+                id: 'descriptive-names',
+                readme: [
+                    '# descriptive-names',
+                    '',
+                    'names say what a value is for',
+                    '',
+                    "A name of one or two letters makes the reader work out what the value is from how it's used. Loop counters, such as",
+                    '`i`, are fine.',
+                ].join('\n'),
+            });
+        });
+
+        it('knows which rules the judge scores: those without patterns', () => {
+            expect([ ...specs.rules.values() ].filter(rule => rule.isJudged()).map(rule => rule.name)).toEqual([ 'descriptive-names' ]);
         });
 
         it('is valid, with every pattern rule getting the verdict each of its examples says', () => {
@@ -230,12 +248,23 @@ describe('a specs directory', () => {
             }), [
                 'projects/greeter/project.json: template.commit is "--output=/tmp/x", not a commit SHA, as hexadecimal',
             ] ],
-            [ 'a case or a project has a symbolic link in it', () => {
+            [ "a rule has a hidden symbolic link in an example, which the judge's copy would keep", () => {
+                write('rules/descriptive-names/pass/dotfiles/after/greeting.ts', 'export const greeting = () => `Hello!`;\n');
+                symlinkSync('/etc/hosts', path('rules/descriptive-names/pass/dotfiles/after/.env'));
+            }, [
+                'rules/descriptive-names/pass/dotfiles/after/.env is a symbolic link, which a specs directory may not have',
+            ] ],
+            [ 'a case, a project or a rule has a symbolic link in it', () => {
                 symlinkSync('/etc', path('cases/greet-a-visitor/expected/secrets'));
                 symlinkSync('../../../outside', path('projects/greeter/fixture/escape'));
+                // an example is read and copied too, into what the judge is given
+                symlinkSync('/etc/hosts', path('rules/descriptive-names/pass/leak.ts'));
+                symlinkSync('/etc', path('rules/descriptive-names/fail/one-letter-names/after/secrets'));
             }, [
                 'cases/greet-a-visitor/expected/secrets is a symbolic link, which a specs directory may not have',
                 'projects/greeter/fixture/escape is a symbolic link, which a specs directory may not have',
+                'rules/descriptive-names/fail/one-letter-names/after/secrets is a symbolic link, which a specs directory may not have',
+                'rules/descriptive-names/pass/leak.ts is a symbolic link, which a specs directory may not have',
             ] ],
             [ 'a project has no project.json', () => rmSync(path('projects/greeter/project.json')), [
                 'projects/greeter/project.json is missing',
@@ -338,8 +367,16 @@ describe('a specs directory', () => {
         it('takes the specs directory, and nothing else: no results, template or checkout', () => {
             expect(parseArguments([ '--validate', '--specs', 'specs' ], '/work')).toMatchObject({ validateOnly: true, specs: '/work/specs' });
             expect(() => parseArguments([ '--validate' ], '/work')).toThrow('--validate and --specs <dir> go together');
-            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow('--specs <dir> goes with --validate, --check-references or --replay');
+            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow(/--specs <dir> goes with --validate, --check-references, --calibrate or --replay[\s\S]+usage/);
             expect(() => parseArguments([ '--validate', '--specs', 'specs', '--pilot' ], '/work')).toThrow(/usage/);
+        });
+
+        it('goes with --calibrate too, which then checks --rules against the specs\' rules, rather than the checklist', () => {
+            expect(parseArguments([ '--calibrate', '--rounds', '/rounds/focus/pilot', '--specs', 'specs', '--out', '/out' ], '/work')).toMatchObject({ calibrateOnly: true, validateOnly: false, specs: '/work/specs' });
+            expect(parseArguments([ '--calibrate', '--rounds', '/rounds/focus/pilot', '--specs', 'specs', '--rules', 'descriptive-names', '--out', '/out' ], '/work')).toMatchObject({ rules: [ 'descriptive-names' ] });
+            expect(() => parseArguments([ '--calibrate', '--rounds', '/rounds/focus/pilot', '--rules', 'descriptive-names', '--out', '/out' ], '/work')).toThrow("--rules names descriptive-names, which isn't an item of the checklist");
+            expect(parseArguments([ '--calibrate', '--rounds', '/rounds/focus/pilot', '--out', '/out' ], '/work').specs).toBeUndefined();
+            expect(() => parseArguments([ '--calibrate', '--validate', '--rounds', '/rounds/focus/pilot', '--specs', 'specs', '--out', '/out' ], '/work')).toThrow(/usage/);
         });
 
         it('says what it checked, when the specs are valid', () => {
