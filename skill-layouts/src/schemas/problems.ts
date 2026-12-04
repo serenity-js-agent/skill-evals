@@ -9,47 +9,77 @@ import { Invalid, parseJson } from '../records.ts';
 export { Invalid, parseJson };
 
 const shown = (value: unknown) => {
-    const json = JSON.stringify(value);
+    const json = JSON.stringify(value) ?? String(value);
     return json.length > 60 ? `${ json.slice(0, 60) }…` : json;
 };
 
+/** A key as a path shows it: after a dot, or in brackets, quoted, where a dot would make it ambiguous */
+const keyOf = (key: PropertyKey) => typeof key === 'string' && key !== '' && ! /[\s."[\]]/.test(key) ? `.${ key }` : `[${ JSON.stringify(String(key)) }]`;
+
 function pathOf(path: readonly PropertyKey[]): string {
-    return path.reduce<string>((rendered, key) => typeof key === 'number'
-        ? `${ rendered }[${ key }]`
-        : rendered ? `${ rendered }.${ String(key) }` : String(key), '');
+    return path.reduce<string>((rendered, key) => typeof key === 'number' ? `${ rendered }[${ key }]` : `${ rendered }${ keyOf(key) }`, '').replace(/^\./, '');
 }
 
-/** The fields of the object schema at `path` in `schema`, or the keys of a record of an enum's, to list what an object takes. */
-function fieldsAt(schema: z.ZodType, path: readonly PropertyKey[]): string[] {
-    const unwrapped = schema instanceof z.ZodNullable || schema instanceof z.ZodOptional ? schema.unwrap() as z.ZodType : schema;
-    if (path.length === 0) {
-        if (unwrapped instanceof z.ZodRecord && unwrapped.keyType instanceof z.ZodEnum) {
-            return unwrapped.keyType.options.map(String);
+const unwrapped = (schema: z.ZodType): z.ZodType => schema instanceof z.ZodNullable || schema instanceof z.ZodOptional ? unwrapped(schema.unwrap() as z.ZodType) : schema;
+
+/**
+ * The fields of the object schema at `path` in `schema`, or the keys of a record of an enum's, to list what an object
+ * takes. A union's option is the one `input`, the object at `path`, names by its discriminator; along the way, every
+ * option's fields.
+ */
+function fieldsAt(schema: z.ZodType, path: readonly PropertyKey[], input: unknown): string[] {
+    const at = unwrapped(schema);
+    if (at instanceof z.ZodDiscriminatedUnion) {
+        const options = at.options as z.ZodType[];
+        if (path.length === 0) {
+            const discriminator = at._zod.def.discriminator;
+            const named = (input as Record<string, unknown> | undefined)?.[discriminator];
+            const option = options.find(each => each instanceof z.ZodObject && (each.shape[discriminator] as z.ZodLiteral | undefined)?.value === named);
+            return option ? fieldsAt(option, path, input) : [ ...new Set(options.flatMap(each => fieldsAt(each, path, input))) ];
         }
-        return unwrapped instanceof z.ZodObject ? Object.keys(unwrapped.shape) : [];
+        return [ ...new Set(options.flatMap(each => fieldsAt(each, path, input))) ];
+    }
+    if (path.length === 0) {
+        if (at instanceof z.ZodRecord && at.keyType instanceof z.ZodEnum) {
+            return at.keyType.options.map(String);
+        }
+        return at instanceof z.ZodObject ? Object.keys(at.shape) : [];
     }
     const [ key, ...rest ] = path;
-    if (unwrapped instanceof z.ZodObject) {
-        const field = (unwrapped.shape as Record<string, z.ZodType>)[String(key)];
-        return field ? fieldsAt(field, rest) : [];
+    if (at instanceof z.ZodObject) {
+        const field = (at.shape as Record<string, z.ZodType>)[String(key)];
+        return field ? fieldsAt(field, rest, input) : [];
     }
-    if (unwrapped instanceof z.ZodArray) {
-        return fieldsAt(unwrapped.element as z.ZodType, rest);
+    if (at instanceof z.ZodArray) {
+        return fieldsAt(at.element as z.ZodType, rest, input);
     }
-    if (unwrapped instanceof z.ZodRecord) {
-        return fieldsAt(unwrapped.valueType as z.ZodType, rest);
+    if (at instanceof z.ZodRecord) {
+        return fieldsAt(at.valueType as z.ZodType, rest, input);
     }
     return [];
 }
 
 function linesOf(schema: z.ZodType, issue: z.core.$ZodIssue, file: string): string[] {
     const path = pathOf(issue.path);
-    if (issue.code === 'unrecognized_keys') {
-        const known = fieldsAt(schema, issue.path);
-        return issue.keys.map(key => `${ file }: ${ path ? `${ path }.${ key }` : key } isn't a field it takes: ${ known.join(', ') }`);
-    }
     const input = (issue as { input?: unknown }).input;
-    return [ input === undefined && issue.code === 'invalid_type'
+    if (issue.code === 'unrecognized_keys') {
+        const known = fieldsAt(schema, issue.path, input);
+        return issue.keys.map(key => `${ file }: ${ pathOf([ ...issue.path, key ]) } isn't a field it takes: ${ known.join(', ') }`);
+    }
+    if (issue.code === 'invalid_key') {
+        const parent = pathOf(issue.path.slice(0, -1));
+        return [ `${ file }: ${ parent ? `${ parent } ` : '' }has the key ${ shown(issue.path.at(-1)) }, which isn't ${ issue.issues[0]?.message ?? 'one it takes' }` ];
+    }
+    if (issue.code === 'invalid_union' && 'discriminator' in issue && typeof issue.discriminator === 'string') {
+        // the issue is on the discriminator, and its input is the object that has it
+        const named = (input as Record<string, unknown> | undefined)?.[issue.discriminator];
+        const options = (issue as { options?: unknown[] }).options ?? [];
+        return [ named === undefined
+            ? `${ file }: ${ path } is missing`
+            : `${ file }: ${ path } is ${ shown(named) }, not one of ${ options.join(', ') }` ];
+    }
+    // a field that's missing has no input, whatever it would have had to be
+    return [ input === undefined
         ? `${ file }: ${ path || 'the file' } is missing`
         : `${ file }: ${ path || 'the file' } is ${ shown(input) }, not ${ issue.message }` ];
 }

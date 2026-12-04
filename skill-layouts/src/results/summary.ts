@@ -1,9 +1,7 @@
 // The summary of one results directory, one condition: the statistics of each agent's runs, which the layouts
 // evaluation's decision rule read, and how the reviewer's verdicts compare with the patterns'.
-import { AGENTS } from '../agents/index.ts';
-import type { PlannedRun, Reviews, RunRecord } from './schemas.ts';
-
-type Agent = typeof AGENTS[number];
+import { type Agent, AGENTS } from '../agents/index.ts';
+import type { Reviews, RunRecord } from './schemas.ts';
 
 export interface Share {
     count: number;
@@ -91,11 +89,11 @@ const shown = (value: Share | undefined) => value ? `${ value.count }/${ value.o
 export class Summary {
 
     /**
-     * The summary of `results`, the runs of one results directory with their records. A rule's verdict is the
-     * reviewer's, where `reviews` has one, and otherwise the record's.
+     * The summary of `records`, the runs of one results directory. A rule's verdict is the reviewer's, where `reviews`
+     * has one, and otherwise the record's.
      */
-    static of(results: ReadonlyArray<{ run: PlannedRun, record: RunRecord }>, reviews: Reviews): Summary {
-        const scored = results.map(({ record }) => {
+    static of(records: readonly RunRecord[], reviews: Reviews): Summary {
+        const scored = records.map(record => {
             const review = reviews[record.id] ?? {};
             const verdicts = new Map(record.verdicts.map(({ rule, verdict }) => [ rule, verdict ]));
             for (const [ rule, { verdict } ] of Object.entries(review)) {
@@ -104,15 +102,15 @@ export class Summary {
             return { record, conventions: { passed: [ ...verdicts.values() ].filter(verdict => verdict === 'pass').length, applicable: [ ...verdicts.values() ].filter(verdict => verdict !== 'n/a').length } };
         });
         // the reviewer's verdicts on the rules the patterns scored, and how many of those differ from the patterns'
-        const compared = results.flatMap(({ record }) => record.verdicts
+        const compared = records.flatMap(record => record.verdicts
             .filter(({ by, rule }) => by === 'patterns' && reviews[record.id]?.[rule] !== undefined)
             .map(({ rule, verdict }) => reviews[record.id][rule].verdict !== verdict));
         const byAgent = new Map(AGENTS.flatMap(agent => {
             const theirs = scored.filter(({ record }) => record.agent === agent);
             return theirs.length > 0 ? [ [ agent, statsOf(theirs) ] as const ] : [];
         }));
-        const reviewed = results.filter(({ record }) => Object.keys(reviews[record.id] ?? {}).length > 0).length;
-        return new Summary(results.length, reviewed, { scored: compared.length, disagreed: compared.filter(Boolean).length }, byAgent);
+        const reviewed = records.filter(record => Object.keys(reviews[record.id] ?? {}).length > 0).length;
+        return new Summary(records.length, reviewed, { scored: compared.length, disagreed: compared.filter(Boolean).length }, byAgent);
     }
 
     readonly runs: number;

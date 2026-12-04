@@ -569,8 +569,9 @@ results from before a reparse, the earlier scores and summaries, and `compare.md
 The conversion refuses to convert anything unless each request is its case: its prompt is the case's `prompt.md`, its
 fixture is its project's `fixture/`, its reference solution is `expected/`, and the checklist's items it exercises are
 the case's rules. That's what makes the request hashes in the converted `conditions.json` true of the runs. It
-refuses a run whose stream, parsed again, doesn't give the skill reads its `result.json` recorded, and checks every
-file it writes against its schema.
+refuses a run whose stream, parsed again, doesn't give the skill reads its `result.json` recorded, a field of a
+`result.json` it has no place for, and a verdict of the reviewer's on a run it doesn't convert, which no
+`reviews.json` would keep. It reads every results file it writes back through its schema.
 
 On the three rounds the reviewer scored, `--calibrate --dry-run` gives the judge the same briefs, with the same
 fingerprints and held-out verdicts, from the converted rounds as from the originals. The converted summaries have the

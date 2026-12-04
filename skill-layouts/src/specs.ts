@@ -259,7 +259,8 @@ function linkProblems(directory: string): string[] {
  * Every .git under `cases/`, `projects/` and `rules/`, a directory or a file, in any case, hidden or not, each as a
  * problem naming its path. git takes one for a repository's, and the harness runs git in those trees, outside the
  * checks' sandbox, so a repository's configuration there could name a command for it to run. One beside them is the
- * specs directory's own clone, which the harness never runs git in.
+ * specs directory's own clone, which the harness doesn't run git in, but for the one-off conversion of the recorded
+ * rounds, which reads its commit with GIT_SETTINGS, and none of its configuration.
  */
 function gitEntryProblems(directory: string): string[] {
     const problems: string[] = [];

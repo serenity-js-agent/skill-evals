@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { PlannedRun, Reviews, RunRecord } from '../src/results/schemas.ts';
+import type { Reviews, RunRecord } from '../src/results/schemas.ts';
 import { Summary } from '../src/results/summary.ts';
 
 type Agent = RunRecord['agent'];
@@ -30,9 +30,9 @@ interface Profile {
 const tokens = { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100 };
 
 /** `of` runs of an agent, in one condition: the first `correct` are correct, each passes `conventions` of 10 rules. */
-function runs(agent: Agent, { correct, conventions = 5, loaded, skills = true, networkFailures = 0, agentFailures = 0, timeouts = 0, modelUnreported = 0, models, of = 24 }: Profile): Array<{ run: PlannedRun, record: RunRecord }> {
+function runs(agent: Agent, { correct, conventions = 5, loaded, skills = true, networkFailures = 0, agentFailures = 0, timeouts = 0, modelUnreported = 0, models, of = 24 }: Profile): RunRecord[] {
     return Array.from({ length: of }, (_, index) => {
-        const run: PlannedRun = { id: `${ agent }-${ index }`, agent, case: `case-${ index % 8 }`, repeat: Math.floor(index / 8) + 1, order: index + 1 };
+        const run = { id: `${ agent }-${ index }`, agent, case: `case-${ index % 8 }`, repeat: Math.floor(index / 8) + 1 };
         const outcome = index < correct ? 'correct' : (index < correct + networkFailures ? 'network-failure' : (index < correct + networkFailures + agentFailures ? 'agent-failure' : 'incorrect'));
         const record: RunRecord = {
             ...run,
@@ -53,7 +53,7 @@ function runs(agent: Agent, { correct, conventions = 5, loaded, skills = true, n
             environment: { agent: [], checksSandboxed: true, serverRequests: { agent: 0, checks: 0 } },
             rescored: null,
         };
-        return { run, record };
+        return record;
     });
 }
 
@@ -89,13 +89,13 @@ describe('Summary', () => {
     });
 
     it('counts the failed runs in the mean time', () => {
-        const all = runs('kiro', { correct: 2, networkFailures: 1, agentFailures: 1, of: 4 }).map(({ run, record }, index) => ({ run, record: { ...record, durationMs: (index + 1) * 1000 } }));
+        const all = runs('kiro', { correct: 2, networkFailures: 1, agentFailures: 1, of: 4 }).map((record, index) => ({ ...record, durationMs: (index + 1) * 1000 }));
 
         expect(statsOf(Summary.of(all, {}), 'kiro').meanDurationMs).toBe(2500);
     });
 
     it('breaks the results down by the mix of models each run used, when it used more than one', () => {
-        const mixed = runs('copilot', { correct: 12 }).map(({ run, record }, index) => ({ run, record: index % 2 === 1 ? { ...record, trace: { ...record.trace, models: [ 'gpt-6', 'claude-sonnet-5.5' ] } } : record }));
+        const mixed = runs('copilot', { correct: 12 }).map((record, index) => (index % 2 === 1 ? { ...record, trace: { ...record.trace, models: [ 'gpt-6', 'claude-sonnet-5.5' ] } } : record));
 
         expect(Object.keys(statsOf(Summary.of(mixed, {}), 'copilot').byModel)).toEqual([ 'claude-sonnet-5.5', 'claude-sonnet-5.5 + gpt-6' ]);
     });
@@ -133,19 +133,19 @@ describe('Summary', () => {
     });
 
     it('takes the mean tokens over the runs that report them only', () => {
-        const some = runs('copilot', { correct: 4, of: 4 }).map(({ run, record }, index) => ({ run, record: { ...record, usage: { ...record.usage, tokens: index < 2 ? { ...tokens, output: 1000 * index } : null } } }));
+        const some = runs('copilot', { correct: 4, of: 4 }).map((record, index) => ({ ...record, usage: { ...record.usage, tokens: index < 2 ? { ...tokens, output: 1000 * index } : null } }));
 
         expect(statsOf(Summary.of(some, {}), 'copilot').meanTokens).toBe(1500);
     });
 
     it('reports no credits, and no cost, when any run of an agent lacks them', () => {
-        const all = runs('kiro', { correct: 4, of: 4 }).map(({ run, record }, index) => ({ run, record: { ...record, usage: { ...record.usage, credits: index === 0 ? null : 1, costUsd: index === 0 ? null : 0.5 } } }));
+        const all = runs('kiro', { correct: 4, of: 4 }).map((record, index) => ({ ...record, usage: { ...record.usage, credits: index === 0 ? null : 1, costUsd: index === 0 ? null : 0.5 } }));
 
         expect(statsOf(Summary.of(all, {}), 'kiro')).toMatchObject({ totalCredits: undefined, totalCostUsd: undefined });
     });
 
     it("shows n/a for what an agent doesn't report, a cost in dollars to two decimals, and a share of nothing as 0/0 (0%)", () => {
-        const costed = runs('kiro', { correct: 0, agentFailures: 2, of: 2 }).map(({ run, record }) => ({ run, record: { ...record, usage: { ...record.usage, costUsd: 0.125 } } }));
+        const costed = runs('kiro', { correct: 0, agentFailures: 2, of: 2 }).map(record => ({ ...record, usage: { ...record.usage, costUsd: 0.125 } }));
 
         expect(Summary.of(costed, {}).toMarkdown()).toMatch(/^\| kiro \| 2 \| 0\/0 \(0%\) \|.*\| n\/a \| 60 s \| 1\.50 \| \$0\.25 \|$/m);
         expect(Summary.of(runs('copilot', { correct: 18 }), {}).toMarkdown()).toMatch(/^\| copilot \|.*\| 1100 \| 60 s \| n\/a \| n\/a \|$/m);

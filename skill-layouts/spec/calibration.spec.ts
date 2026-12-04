@@ -270,6 +270,24 @@ describe('calibrating the judge', () => {
             expect(at(two).reviewedRuns.map(run => [ run.round, run.id ])).toEqual([ [ 'copilot-check', 'bbbb0002' ], [ 'copilot-check', 'cccc0001' ], [ 'copilot-check', 'bbbb0001' ] ]);
         });
 
+        it('refuses a round whose runs repeat an ID, or a place in its order, naming the results directories they are in', () => {
+            const two = join(root, 'two');
+            writeResults(join(two, 'b'), { runs: [ { id: 'aaaa0001', case: '9-new-interface', order: 1 } ] });
+            writeResults(join(two, 'c'), { runs: [ { id: 'aaaa0001', case: '9-new-interface', order: 2 } ] });
+
+            expect(() => at(two)).toThrow(`two has two runs aaaa0001, in ${ join(two, 'b') } and ${ join(two, 'c') }: a round's runs each have an ID of their own`);
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 1 } ] });
+            expect(() => at(two)).toThrow(`two has two runs in place 1 of its order, aaaa0001 and cccc0001, in ${ join(two, 'b') } and ${ join(two, 'c') }`);
+        });
+
+        it("refuses a run ID, or a reviewed run's or rule's name, that would lead out of the results directory", () => {
+            write(join(round, 'plan.json'), JSON.stringify([ { id: '../x', agent: 'kiro', case: '6-duplication', repeat: 1, order: 1 } ]));
+
+            expect(() => at(round)).toThrow(`${ join(round, 'plan.json') }: [0].id is "../x", not a name, without a slash, and not . or ..`);
+            writeResults(round, { runs: [ { id: 'aaaaaaaa', case: '6-duplication' } ], reviews: { '..': reviewOf({ structure: 'pass' }) } });
+            expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') }: has the key "..", which isn't a name, without a slash, and not . or ..`);
+        });
+
         it("refuses a directory that isn't a round, naming it, as the original results of a mode are, with their mapping.json", () => {
             const original = join(root, 'regression', 'pilot');
             write(join(original, 'mapping.json'), '[]');
@@ -293,10 +311,10 @@ describe('calibrating the judge', () => {
         it("refuses a results directory without conditions.json, and a round whose results directories don't record one template commit and one port", () => {
             const two = join(root, 'two');
             writeResults(join(two, 'b'), { runs: [ { id: 'bbbb0001', case: '9-new-interface' } ], templateCommit: '1'.repeat(40) });
-            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface' } ], templateCommit: '2'.repeat(40), port: 4171 });
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 2 } ], templateCommit: '2'.repeat(40), port: 4171 });
 
             expect(() => at(two)).toThrow(`two's runs started from 2 template commits, ${ '1'.repeat(40) }, ${ '2'.repeat(40) }, as their conditions.json record them, and a round is rebuilt from one`);
-            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface' } ], templateCommit: '1'.repeat(40), port: 4171 });
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 2 } ], templateCommit: '1'.repeat(40), port: 4171 });
             expect(() => at(two)).toThrow("two's runs had the local API server on 2 ports, 4170, 4171, as their conditions.json record them, and the URLs the runs were given name one");
             rmSync(join(round, 'conditions.json'));
             expect(() => at(round)).toThrow(`focus's ${ round } has no conditions.json, which records the template's commit and the local API server's port the runs had`);
@@ -949,6 +967,15 @@ describe('calibrating the judge', () => {
                 await expect(calibration(judge.spawn).run([ round, named ]))
                     .rejects.toThrow(`a round is named examples, which the sessions of the rules' examples are kept under: give ${ named } a directory of another name`);
             }
+            expect(judge.prompts).toHaveLength(0);
+        });
+
+        it("reads every round before it judges anything, so a round it can't read stops it before it spends anything", async () => {
+            const judge = fakeJudge();
+            const unreadable = join(root, 'unreadable');
+            write(join(unreadable, 'mapping.json'), '[]');
+
+            await expect(calibration(judge.spawn).run([ round, unreadable ])).rejects.toThrow(`${ unreadable } isn't a round's results`);
             expect(judge.prompts).toHaveLength(0);
         });
 

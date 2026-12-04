@@ -12,8 +12,8 @@ import { parseArgs } from 'node:util';
 import { run } from '../skill-layouts/src/child-processes.ts';
 import { hashOf } from '../skill-layouts/src/conditions.ts';
 import { CHECKLIST } from '../skill-layouts/src/conventions.ts';
+import { GIT_SETTINGS, gitEnvironment } from '../skill-layouts/src/git.ts';
 import { harnessSkillDirectories, LAYOUTS_SKILLS } from '../skill-layouts/src/harness-skills.ts';
-import { nodeFilesystem } from '../skill-layouts/src/judging/filesystem.ts';
 import { ReviewGuide } from '../skill-layouts/src/judging/review-guide.ts';
 import { evalRoot } from '../skill-layouts/src/layouts.ts';
 import { loadRequests } from '../skill-layouts/src/requests.ts';
@@ -42,14 +42,16 @@ if (repositories.length !== 1) {
     throw new Error(`the specs' projects start from ${ repositories.length } templates, and the rounds were run from one`);
 }
 
-// the specs' commit, when they're a clone with nothing uncommitted, so conditions.json names exactly what they were
+// the specs' commit, when they're a clone with nothing uncommitted, so conditions.json names exactly what they were;
+// git runs in their clone with the harness's settings, so the clone's configuration names no command for it to run
+const git = (...args: string[]) => run('git', [ ...GIT_SETTINGS, ...args ], { cwd: specsDirectory, env: gitEnvironment(process.env) }).trim();
 const inRepository = existsSync(join(specsDirectory, '.git'));
-if (inRepository && run('git', [ 'status', '--porcelain' ], { cwd: specsDirectory }).trim() !== '') {
+if (inRepository && git('status', '--porcelain') !== '') {
     throw new Error(`${ specsDirectory } has uncommitted changes: commit them, so the converted conditions name the specs' commit`);
 }
 
 const context = {
-    specsCommit: inRepository ? run('git', [ 'rev-parse', 'HEAD' ], { cwd: specsDirectory }).trim() : null,
+    specsCommit: inRepository ? git('rev-parse', 'HEAD') : null,
     requestHashes: specs.requestHashes(hashOf),
     templateRepository: repositories[0],
     rulesHash: hashOf(join(evalRoot, 'src', 'conventions.ts')),
@@ -57,11 +59,13 @@ const context = {
     guide: ReviewGuide.parse(readFileSync(REVIEW_GUIDE, 'utf8'), CHECKLIST),
     skills: harnessSkillDirectories(),
     hashOf,
-    filesystem: nodeFilesystem(),
 };
 
 for (const round of positionals.map(path => resolve(path))) {
     const converted = join(out, basename(round));
+    if (`${ converted }/`.startsWith(`${ round }/`)) {
+        throw new Error(`${ converted } is inside ${ round }: give the conversion an --out outside the rounds, so it writes nothing into the originals`);
+    }
     if (existsSync(converted)) {
         throw new Error(`${ converted } exists: give the conversion an --out without the round in it`);
     }

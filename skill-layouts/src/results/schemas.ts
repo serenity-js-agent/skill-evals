@@ -82,7 +82,7 @@ export const PackageSourceRecord = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('checkouts'), checkouts: z.array(z.strictObject({ path: aString, commit }, { error: 'an object' }), { error: 'a list' }), tarballs: integrities }),
     z.strictObject({ kind: z.literal('workspace'), root: aString, commit, tarballs: integrities }),
     z.strictObject({ kind: z.literal('registry'), versions: z.record(aString, aString, { error: 'an object' }), tarballs: integrities }),
-], { error: 'one of checkouts, workspace, registry, as kind' });
+], { error: 'one of checkouts, workspace, registry' });
 
 /** What the runs of a results directory evaluated */
 export const Conditions = z.strictObject({
@@ -100,7 +100,7 @@ export const Conditions = z.strictObject({
         }, { error: 'an object' }), { error: 'an object' }),
     }, { error: 'an object' }),
     templates: z.record(aString, commit, { error: 'an object' }),        // repository → commit
-    lockfiles: z.record(aString, sha256, { error: 'an object' }),        // template → its saved lockfile's hash
+    lockfiles: z.record(name, sha256, { error: 'an object' }),           // template → its saved lockfile's hash
     apiServer: z.strictObject({ port }, { error: 'an object' }),
     agents: z.partialRecord(agentId, z.strictObject({ model: aString, version: aString }, { error: 'an object' }), { error: 'an object' }),
 }, { error: 'an object' });

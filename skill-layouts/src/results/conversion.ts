@@ -1,15 +1,16 @@
 // Converts a round the layouts evaluation recorded, `<round>/pilot/`, into the results format: a directory of results
 // directories, one per layout, `<out>/<layout>/`, and a manifest of every original file and what became of it. It
-// reads the originals with the readers that wrote them, results.ts and records.ts, and runs once, so it uses the
-// filesystem directly, as those readers do. Each converted file is checked against its schema as it's written.
+// reads the originals with the readers that wrote them, results.ts and records.ts, and runs once, before it's deleted
+// with them, so it uses Node.js's filesystem directly, as those readers do, rather than one it's given. Each converted
+// file is read back through its schema once it's written.
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { adapterOf, type Agent } from '../agents/index.ts';
+import { adapterOf } from '../agents/index.ts';
 import { CHECKLIST, exercises } from '../conventions.ts';
-import { type Filesystem, writeJsonTo } from '../judging/filesystem.ts';
+import { nodeFilesystem, writeJsonTo } from '../judging/filesystem.ts';
 import type { ReviewGuide } from '../judging/review-guide.ts';
 import { LAYOUTS } from '../layouts.ts';
 import type { Request } from '../requests.ts';
@@ -40,7 +41,6 @@ export interface ConversionContext {
     /** What a run's stream is parsed for its skill reads with */
     skills: SkillDirectories;
     hashOf: (path: string) => string;
-    filesystem: Pick<Filesystem, 'readFile' | 'writeFile' | 'exists'>;
 }
 
 /** What an original file became */
@@ -64,6 +64,15 @@ const PATTERN_RULES = new Set<string>(CHECKLIST.filter(item => item.scoredBy ===
 
 /** The files of an original run that aren't copied: the result is converted, and the result before a reparse is history */
 const NOT_COPIED = new Set([ 'result.json', 'result.before-reparse.json' ]);
+
+/** The fields of an original result.json the conversion maps, and the one it drops: when --rescore-checks last ran */
+const MAPPED = new Set([
+    'id', 'outcome', 'tsc', 'test', 'loading', 'skillReads', 'checks', 'tokens', 'durationMs', 'agentExitCode', 'timedOut',
+    'testAttempts', 'unreachable', 'costUsd', 'tokensReported', 'credits', 'premiumRequests', 'totalNanoAiu', 'autoMode',
+    'completedToolCalls', 'shellCommands', 'checksSandboxed', 'agentEnvironment', 'serverRequests', 'models',
+    'modelAnswered', 'modelUnreported', 'agentFailure', 'agentVersion', 'rescored',
+]);
+const DROPPED = new Set([ 'checksRescored' ]);
 
 const sha256Of = (file: string) => `sha256:${ createHash('sha256').update(readFileSync(file)).digest('hex') }`;
 
@@ -95,8 +104,15 @@ function loadingOf(record: OriginalRecord, layout: string): RunRecord['loading']
 
 /** A run's result.json in the results format */
 export function convertedRecord(planned: OriginalRun, record: OriginalRecord): RunRecord {
+    if (record.id !== planned.id) {
+        throw new Error(`run ${ planned.id }'s result.json is run ${ record.id }'s`);
+    }
     if ('model' in record) {
         throw new Error(`run ${ record.id }'s result.json has the legacy model field, which nothing reads any more`);
+    }
+    const unknown = Object.keys(record).filter(field => ! MAPPED.has(field) && ! DROPPED.has(field));
+    if (unknown.length > 0) {
+        throw new Error(`run ${ record.id }'s result.json has ${ unknown.join(', ') }, which the conversion doesn't know what to do with`);
     }
     if (record.unreachable.length > 0) {
         throw new Error(`run ${ record.id }'s result.json names the URLs it couldn't reach, ${ record.unreachable.join(', ') }, where the results format names the APIs`);
@@ -150,10 +166,18 @@ export function convertRound(original: string, out: string, context: ConversionC
     const plan = store.plan();
     const scores = store.scores();
     const recorded = store.conditions();
-    if (recorded === undefined) {
-        throw new Error(`${ mode } has no conditions.json`);
+    if (recorded?.shared.serenityJs?.commit === undefined || recorded.shared.template?.commit === undefined || recorded.shared.apiServer === undefined) {
+        throw new Error(`${ mode }'s conditions.json doesn't record serenity-js's commit, the template's and the local API server's port, which the converted conditions.json has to`);
     }
-    const fixtures = existsSync(join(mode, 'fixtures.json')) ? JSON.parse(readFileSync(join(mode, 'fixtures.json'), 'utf8')) as { serenityJs?: { clone?: string } } : {};
+    const fixtures = existsSync(join(mode, 'fixtures.json')) ? JSON.parse(readFileSync(join(mode, 'fixtures.json'), 'utf8')) as { serenityJs?: { clone?: unknown } } : {};
+    const clone = typeof fixtures.serenityJs?.clone === 'string' ? fixtures.serenityJs.clone : 'serenity-js';
+    // the reviewer's verdicts on a run without a result, which no results directory would keep
+    const converted = new Set(plan.filter(run => (LAYOUTS as readonly string[]).includes(run.layout) && store.hasResult(run.id)).map(run => run.id));
+    const lost = Object.entries(scores).filter(([ id ]) => ! converted.has(id)).flatMap(([ id, verdicts ]) => Object.entries(verdicts).filter(([ , value ]) => value).map(([ item ]) => `${ id }'s ${ item }`));
+    if (lost.length > 0) {
+        throw new Error(`the reviewer gave verdicts on runs without a result, which the conversion would lose: ${ lost.join(', ') }`);
+    }
+    const filesystem = nodeFilesystem();
     const template = basename(context.templateRepository);
     const manifest = new Map<string, ManifestEntry>(filesIn(original).map(path => [ path, { path, sha256: sha256Of(join(original, path)), as: 'originals only', to: [] } ]));
     const mark = (path: string, as: ManifestEntry['as'], to: string) => {
@@ -168,7 +192,7 @@ export function convertRound(original: string, out: string, context: ConversionC
         if (runs.length === 0) {
             continue;
         }
-        const results = new ResultsDirectory(join(out, layout), context.filesystem);
+        const results = new ResultsDirectory(join(out, layout), filesystem);
         const planned: PlannedRun[] = runs.map(({ run, order }) => ({ id: run.id, agent: run.agent, case: run.request, repeat: run.repeat, order }));
         results.savePlan(planned);
         mark('pilot/mapping.json', 'converted', `${ layout }/plan.json`);
@@ -186,11 +210,15 @@ export function convertRound(original: string, out: string, context: ConversionC
             for (const file of filesIn(store.run(run.id).directory).filter(name => ! NOT_COPIED.has(name))) {
                 const from = `pilot/runs/${ run.id }/${ file }`;
                 const to = `${ layout }/runs/${ run.id }/${ file }`;
+                // a run's directory that's a link leads outside the round, which the manifest doesn't list
+                if (! manifest.has(from)) {
+                    throw new Error(`${ from } isn't a file of the round's own, which the manifest lists: is pilot/runs/${ run.id } a link?`);
+                }
                 mkdirSync(dirname(join(out, to)), { recursive: true });
                 copyFileSync(join(original, from), join(out, to));
                 mark(from, 'copied', to);
             }
-            return { run: planned.find(each => each.id === run.id)!, record: converted };
+            return converted;
         });
 
         const reviews = validated(Reviews, Object.fromEntries(runs.flatMap(({ run }) => {
@@ -210,11 +238,11 @@ export function convertRound(original: string, out: string, context: ConversionC
         copyFileSync(join(mode, 'layouts', layout, 'package-lock.json'), lockfile);
         mark(`pilot/layouts/${ layout }/package-lock.json`, 'copied', relative(out, lockfile));
 
-        const agents = [ ...new Set(runs.map(({ run }) => run.agent)) ] as Agent[];
+        const agents = [ ...new Set(runs.map(({ run }) => run.agent)) ];
         results.saveConditions(validated(Conditions, {
             packages: {
                 kind: 'checkouts',
-                checkouts: [ { path: fixtures.serenityJs?.clone ?? 'serenity-js', commit: recorded.shared.serenityJs.commit } ],
+                checkouts: [ { path: clone, commit: recorded.shared.serenityJs.commit } ],
                 tarballs: integritiesOf(lockfile),
             },
             skills: { shipped: layout !== 'none', hash: recorded.shared.skills[layout], hidden: context.hidden },
@@ -249,7 +277,7 @@ export function convertRound(original: string, out: string, context: ConversionC
             }
         }
     }
-    writeJsonTo(context.filesystem, join(out, 'manifest.json'), entries);
+    writeJsonTo(filesystem, join(out, 'manifest.json'), entries);
     return { name: basename(original), layouts, manifest: entries };
 }
 

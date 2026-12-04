@@ -66,7 +66,6 @@ describe('converting a recorded round', () => {
         guide: { cites: (id, item) => id === 'aaaa0001' && item === 'structure' },
         skills: harnessSkillDirectories(),
         hashOf,
-        filesystem: nodeFilesystem(),
     });
 
     beforeEach(() => {
@@ -186,6 +185,21 @@ describe('converting a recorded round', () => {
         expect(() => convertRound(original, out, context())).toThrow("run aaaa0001's stream, parsed again, doesn't give the skill reads its result.json recorded");
     });
 
+    it("refuses a result.json of another run than the plan's, and the reviewer's verdicts on a run it doesn't convert", () => {
+        write(join(original, 'pilot', 'runs', 'aaaa0001', 'result.json'), JSON.stringify(originalResult('bbbb0001')));
+
+        expect(() => convertRound(original, out, context())).toThrow("run aaaa0001's result.json is run bbbb0001's");
+        write(join(original, 'pilot', 'runs', 'aaaa0001', 'result.json'), JSON.stringify(originalResult('aaaa0001')));
+        write(join(original, 'pilot', 'review', 'scores.json'), JSON.stringify({ aaaa0001: { structure: 'pass' }, cccc0001: { structure: 'fail', grouping: '' } }));
+        expect(() => convertRound(dirname(join(original, 'x')), join(root, 'again'), context())).toThrow("the reviewer gave verdicts on runs without a result, which the conversion would lose: cccc0001's structure");
+    });
+
+    it("refuses a field of a result.json it doesn't know what to do with, and drops the one it knows is history", () => {
+        write(join(original, 'pilot', 'runs', 'aaaa0001', 'result.json'), JSON.stringify(originalResult('aaaa0001', { checksRescored: '2026-11-18T14:38:58.031Z', newField: 1 })));
+
+        expect(() => convertRound(original, out, context())).toThrow("run aaaa0001's result.json has newField, which the conversion doesn't know what to do with");
+    });
+
     it.each([
         [ 'the legacy model field', { model: 'claude' }, "run aaaa0001's result.json has the legacy model field, which nothing reads any more" ],
         [ 'URLs it couldn\'t reach', { unreachable: [ 'https://api.mathjs.org/v4/' ] }, "run aaaa0001's result.json names the URLs it couldn't reach, https://api.mathjs.org/v4/, where the results format names the APIs" ],
@@ -213,11 +227,13 @@ describe('the cases the requests became', () => {
     const request = (overrides: Partial<Request> = {}): Request => ({ id: 'greet-a-visitor', kind: 'new feature', prompt: 'Greet each visitor by name, and add a test for it.', needs: [], apis: [ 'mathjs' ], ...overrides });
 
     it("lists each way a request isn't its case: its prompt, its fixture, its reference solution, its rules, or no case at all", () => {
+        write(join(root, 'fixtures', 'reference-solutions', 'greet-a-visitor', 'src', 'greeting.ts'), 'another solution\n');
         const problems = casesAreRequests(specs, [ request({ prompt: 'Greet them.', fixture: 'greeter' }), request({ id: 'no-such-case' }) ], { root, hashOf });
 
         expect(problems).toEqual([
             "request greet-a-visitor's prompt isn't its case's prompt.md",
             "request greet-a-visitor's fixture isn't its case's project's fixture/",
+            "request greet-a-visitor's reference solution isn't its case's expected/",
             "request greet-a-visitor exercises none of the checklist's items, and its case lists the rules descriptive-names, strict-equality",
             'request no-such-case has no case',
         ]);

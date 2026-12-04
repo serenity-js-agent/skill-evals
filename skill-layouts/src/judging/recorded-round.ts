@@ -115,12 +115,14 @@ export class RecordedRounds {
      */
     read(directory: string, name: string = RecordedRound.nameOf(directory)): RecordedRound {
         const resultsDirectories = this.resultsDirectoriesIn(directory).map(path => new ResultsDirectory(path, this.filesystem));
-        const reviewedRuns = resultsDirectories
+        const runs = resultsDirectories
             .flatMap(results => {
                 const reviews = results.reviews();
                 return (results.plan() ?? []).map(planned => ({ results, planned, review: reviews[planned.id] ?? {} }));
             })
-            .sort((one, other) => one.planned.order - other.planned.order)
+            .sort((one, other) => one.planned.order - other.planned.order);
+        RecordedRounds.refuseRepeats(name, runs);
+        const reviewedRuns = runs
             .flatMap(({ results, planned, review }) => {
                 const verdicts = new Map(this.items.flatMap(item => review[item] ? [ [ item, Verdict.of(review[item].verdict) ] as const ] : []));
                 if (verdicts.size === 0) {
@@ -148,6 +150,20 @@ export class RecordedRounds {
             throw new Error(`${ name }'s runs had the local API server on ${ ports.length } ports, ${ ports.join(', ') }, as their conditions.json record them, and the URLs the runs were given name one`);
         }
         return RecordedRound.of({ name, reviewedRuns, templateCommit: commits[0], port: ports[0] });
+    }
+
+    /** Refuses two runs of one ID, whose sessions and rebuilt projects would be kept in one place, and two in one place of the order */
+    private static refuseRepeats(name: string, runs: ReadonlyArray<{ results: ResultsDirectory, planned: PlannedRun }>): void {
+        for (const [ index, { results, planned } ] of runs.entries()) {
+            const sameId = runs.findIndex(other => other.planned.id === planned.id);
+            if (sameId !== index) {
+                throw new Error(`${ name } has two runs ${ planned.id }, in ${ runs[sameId].results.directory } and ${ results.directory }: a round's runs each have an ID of their own`);
+            }
+            const sameOrder = runs.findIndex(other => other.planned.order === planned.order);
+            if (sameOrder !== index) {
+                throw new Error(`${ name } has two runs in place ${ planned.order } of its order, ${ runs[sameOrder].planned.id } and ${ planned.id }, in ${ runs[sameOrder].results.directory } and ${ results.directory }`);
+            }
+        }
     }
 
     /** `directory`, when it's a results directory, or the results directories in it; and it refuses anything else */

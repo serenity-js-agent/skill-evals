@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
 import { ResultsDirectory } from '../src/results/results-directory.ts';
-import { Conditions, type PlannedRun, type RunRecord } from '../src/results/schemas.ts';
+import { Conditions, Plan, type PlannedRun, Reviews, type RunRecord } from '../src/results/schemas.ts';
 import { Summary } from '../src/results/summary.ts';
 import { problemsIn, validated } from '../src/schemas/problems.ts';
 import { MemoryFilesystem } from './memory-filesystem.ts';
@@ -58,7 +58,7 @@ describe('ResultsDirectory', () => {
     it("writes the summary as JSON and as markdown, and knows where a template's lockfile and a run's files go", () => {
         const files = filesystem();
         const results = new ResultsDirectory('/out/b', files);
-        const summary = Summary.of([ { run: planned, record } ], {});
+        const summary = Summary.of([ record ], {});
 
         results.saveSummary(summary);
 
@@ -66,6 +66,14 @@ describe('ResultsDirectory', () => {
         expect(files.files.get('/out/b/summary.md')).toBe(summary.toMarkdown());
         expect(results.lockfile('serenity-js-mocha-template')).toBe('/out/b/lockfiles/serenity-js-mocha-template/package-lock.json');
         expect(results.run('aaaa0001')).toMatchObject({ directory: '/out/b/runs/aaaa0001', diff: '/out/b/runs/aaaa0001/diff.patch', reply: '/out/b/runs/aaaa0001/reply.md', stream: '/out/b/runs/aaaa0001/stream.jsonl' });
+    });
+
+    it("refuses a result.json of another run than its directory's, and a template's name that would lead out of the directory", () => {
+        const files = filesystem();
+        files.writeFile('/out/b/runs/aaaa0001/result.json', JSON.stringify({ ...record, id: 'bbbb0001' }));
+
+        expect(() => new ResultsDirectory('/out/b', files).result('aaaa0001')).toThrow("/out/b/runs/aaaa0001/result.json is run bbbb0001's, not aaaa0001's");
+        expect(() => new ResultsDirectory('/out/b', files).lockfile('..')).toThrow('a template is named "..", which would lead out of /out/b/lockfiles');
     });
 
     it("reads a run's diff and reply, and nothing where it has none", () => {
@@ -95,7 +103,7 @@ describe('ResultsDirectory', () => {
         const conditions = conditionsOf({ templateCommit: 'abc', port: 0 });
 
         expect(problemsIn(Conditions, { ...conditions, agents: { claude: { model: 'x', version: 'y' } } }, 'conditions.json')).toEqual([
-            'conditions.json: templates.https://github.com/serenity-js/serenity-js-mocha-template is "abc", not a commit, as 40 hex digits',
+            'conditions.json: templates["https://github.com/serenity-js/serenity-js-mocha-template"] is "abc", not a commit, as 40 hex digits',
             'conditions.json: apiServer.port is 0, not a port, 1 to 65535',
             "conditions.json: agents.claude isn't a field it takes: kiro, copilot",
         ]);
@@ -113,6 +121,37 @@ describe('problemsIn', () => {
             "f.json: runs[1].extra isn't a field it takes: id",
         ]);
         expect(problemsIn(schema, { name: 'n', runs: [] }, 'f.json')).toEqual([]);
+    });
+
+    it('says a field is missing whatever it would have had to be, an enum, a nullable value or a union', () => {
+        const { verdict: _, ...withoutVerdict } = { verdict: 'pass', heldOut: true };
+        const conditions = conditionsOf({ templateCommit: '1'.repeat(40), port: 4170 });
+        const { kind: __, ...withoutKind } = conditions.packages;
+
+        expect(problemsIn(Plan, [ { id: 'aaaa0001', case: 'c', repeat: 1, order: 1 } ], 'plan.json')).toEqual([ 'plan.json: [0].agent is missing' ]);
+        expect(problemsIn(Reviews, { aaaa0001: { structure: withoutVerdict } }, 'reviews.json')).toEqual([ 'reviews.json: aaaa0001.structure.verdict is missing' ]);
+        expect(problemsIn(Conditions, { ...conditions, specs: { cases: {} }, packages: withoutKind }, 'conditions.json')).toEqual([
+            'conditions.json: packages.kind is missing',
+            'conditions.json: specs.commit is missing',
+        ]);
+    });
+
+    it("names a key that isn't one, and a key a path can't show with a dot, in brackets", () => {
+        expect(problemsIn(Reviews, { '..': {}, '': { structure: { verdict: 'pass', heldOut: true } } }, 'reviews.json')).toEqual([
+            'reviews.json: has the key "..", which isn\'t a name, without a slash, and not . or ..',
+            'reviews.json: has the key "", which isn\'t a name, without a slash, and not . or ..',
+        ]);
+        expect(problemsIn(Conditions, { ...conditionsOf({ templateCommit: 'abc', port: 4170 }) }, 'conditions.json'))
+            .toEqual([ 'conditions.json: templates["https://github.com/serenity-js/serenity-js-mocha-template"] is "abc", not a commit, as 40 hex digits' ]);
+    });
+
+    it("names the fields of a union's option, and a discriminator that isn't one", () => {
+        const conditions = conditionsOf({ templateCommit: '1'.repeat(40), port: 4170 });
+
+        expect(problemsIn(Conditions, { ...conditions, packages: { ...conditions.packages, extra: true } }, 'conditions.json'))
+            .toEqual([ "conditions.json: packages.extra isn't a field it takes: kind, checkouts, tarballs" ]);
+        expect(problemsIn(Conditions, { ...conditions, packages: { ...conditions.packages, kind: 'git' } }, 'conditions.json'))
+            .toEqual([ 'conditions.json: packages.kind is "git", not one of checkouts, workspace, registry' ]);
     });
 
     it('names the file itself when the value is of the wrong kind, and returns the value when it passes', () => {

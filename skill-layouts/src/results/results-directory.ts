@@ -7,6 +7,7 @@ import type { z } from 'zod';
 
 import { type Filesystem, writeJsonTo } from '../judging/filesystem.ts';
 import { parseJson, validated } from '../schemas/problems.ts';
+import { isSafeName } from '../working-copy-paths.ts';
 import { Conditions, Plan, type PlannedRun, Reviews, RunRecord } from './schemas.ts';
 import type { Summary } from './summary.ts';
 
@@ -89,6 +90,9 @@ export class ResultsDirectory {
         if (record === undefined) {
             throw new Error(`${ this.run(id).result } doesn't exist`);
         }
+        if (record.id !== id) {
+            throw new Error(`${ this.run(id).result } is run ${ record.id }'s, not ${ id }'s`);
+        }
         return record;
     }
 
@@ -109,6 +113,9 @@ export class ResultsDirectory {
 
     /** The lockfile saved for a template's projects, `lockfiles/<template>/package-lock.json` */
     lockfile(template: string): string {
+        if (! isSafeName(template)) {
+            throw new Error(`a template is named ${ JSON.stringify(template) }, which would lead out of ${ join(this.directory, 'lockfiles') }`);
+        }
         return join(this.directory, 'lockfiles', template, 'package-lock.json');
     }
 
