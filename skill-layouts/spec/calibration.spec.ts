@@ -1,17 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { Finished } from '../src/child-processes.ts';
 import { run, runBuffer } from '../src/child-processes.ts';
-import { calibrationOf } from '../src/cli.ts';
+import { calibrateJudge, calibrationOf, parseArguments } from '../src/cli.ts';
 import { hashOf } from '../src/conditions.ts';
 import { CHECKLIST, type ChecklistItem, exercises } from '../src/conventions.ts';
 import { harnessBlinding } from '../src/harness-skills.ts';
 import { Ballot } from '../src/judging/ballot.ts';
+import { JudgeBrief } from '../src/judging/brief.ts';
 import { CalibrationFiles } from '../src/judging/calibration.ts';
 import { Comparison } from '../src/judging/comparison.ts';
 import { ExampleProjects, JudgedExample } from '../src/judging/examples.ts';
@@ -25,13 +26,14 @@ import { GuideSection, ReviewGuide } from '../src/judging/review-guide.ts';
 import { RuleVerdict } from '../src/judging/rule-verdict.ts';
 import { JudgeIdentity } from '../src/judging/session-store.ts';
 import { Share } from '../src/judging/share.ts';
-import { FixtureHistory, ProjectBuilder } from '../src/judging/starting-project.ts';
+import { FixtureHistory, ProjectBuilder, StartingProject } from '../src/judging/starting-project.ts';
 import { Verdict, type VerdictName } from '../src/judging/verdict.ts';
 import { readScores } from '../src/records.ts';
 import { referenceFilesOf, withoutMarkers } from '../src/references.ts';
 import { loadRequests } from '../src/requests.ts';
 import { REVIEW_GUIDE } from '../src/review.ts';
 import { Example, gitDirectoryDiff } from '../src/rules.ts';
+import { loadConfig } from '../src/runs.ts';
 import { Specs } from '../src/specs.ts';
 
 const git = (directory: string, ...args: string[]) =>
@@ -72,6 +74,15 @@ const SPECS = join(import.meta.dirname, 'fixtures', 'specs');
 const commands = { run, runBuffer };
 const { requests } = loadRequests();
 const requestOf = (id: string) => requests.find(request => request.id === id)!;
+
+/** The sessions a calibration saved in `<out>/calibration/sessions/`, each as <round>/<run>/<repeat>, sorted */
+const savedSessionsIn = (out: string) => {
+    const directory = join(out, 'calibration', 'sessions');
+    return (readdirSync(directory, { recursive: true }) as string[])
+        .filter(entry => basename(entry) === 'session.json')
+        .map(entry => relative(directory, dirname(join(directory, entry))).split(sep).join('/'))
+        .sort();
+};
 
 describe('calibrating the judge', () => {
 
@@ -799,8 +810,8 @@ describe('calibrating the judge', () => {
             return { spawn, seen, prompts, given };
         }
 
-        const calibration = (spawn: Spawn, { version = 'kiro-cli 3.5.0', model = 'claude-sonnet-5.5', rules = undefined as string[] | undefined } = {}) => calibrationOf(
-            { template, out: join(root, 'out'), work: join(root, 'work'), rules },
+        const calibration = (spawn: Spawn, { version = 'kiro-cli 3.5.0', model = 'claude-sonnet-5.5', rules = undefined as string[] | undefined, dryRun = false } = {}) => calibrationOf(
+            { template, out: join(root, 'out'), work: join(root, 'work'), rules, dryRun },
             { config: { ...config, judge: { agent: 'kiro', model } }, env: { PATH: '/usr/bin', KIRO_API_KEY: 'k' }, spawn, version, protocol: new CalibrationProtocol({ sessionsPerRun: 2 }), filesystem: nodeFilesystem(), log: () => {} },
         );
 
@@ -924,6 +935,176 @@ describe('calibrating the judge', () => {
             expect(judge.prompts).toHaveLength(0);
         });
 
+        describe('a dry run', () => {
+
+            /** A judge that mustn't be started */
+            const never: Spawn = async () => {
+                throw new Error('the dry run started the judge');
+            };
+            const dry = ({ version = 'kiro-cli 3.5.0', rules = undefined as string[] | undefined } = {}) => calibration(never, { version, rules, dryRun: true });
+            const inputsFile = () => new CalibrationFiles(join(root, 'out'), nodeFilesystem()).inputs;
+            const inputsOf = () => JSON.parse(readFileSync(inputsFile(), 'utf8'));
+
+            it('writes what each session would be given, by its round, run and repeat, in inputs.json, without starting the judge', async () => {
+                await dry().inputs([ round ]);
+
+                const inputs = inputsOf();
+                expect(inputs.judge).toEqual({ agent: 'kiro', model: 'claude-sonnet-5.5', version: 'kiro-cli 3.5.0' });
+                expect(inputs.sessions.map((session: { round: string, run: string, repeat: number }) => `${ session.round } ${ session.run } ${ session.repeat }`))
+                    .toEqual([ 'regression aaaaaaaa 1', 'regression aaaaaaaa 2', 'regression bbbbbbbb 1', 'regression bbbbbbbb 2' ]);
+                expect(existsSync(new CalibrationFiles(join(root, 'out'), nodeFilesystem()).sessions.output({ round: 'regression', run: 'aaaaaaaa', repeat: 1 }))).toBe(false);
+                expect(existsSync(new CalibrationFiles(join(root, 'out'), nodeFilesystem()).json)).toBe(false);
+            });
+
+            it('gives each session the fingerprint its session is saved with, when the judge judges it', async () => {
+                await dry().inputs([ round ]);
+                const planned = inputsOf().sessions as Array<{ round: string, run: string, repeat: number, fingerprint: string }>;
+
+                await calibration(fakeJudge().spawn).run([ round ]);
+
+                const sessions = new CalibrationFiles(join(root, 'out'), nodeFilesystem()).sessions;
+                for (const { round: name, run: id, repeat, fingerprint } of planned) {
+                    expect(JSON.parse(readFileSync(join(sessions.output({ round: name, run: id, repeat }), 'session.json'), 'utf8')).fingerprint).toBe(fingerprint);
+                }
+                // and the judge judged no session the dry run didn't list
+                expect(savedSessionsIn(join(root, 'out'))).toEqual(planned.map(({ round: name, run: id, repeat }) => `${ name }/${ id }/${ repeat }`).sort());
+            });
+
+            it("hashes each brief without the judge, so another version of the judge's agent changes the fingerprints and not the briefs' hashes", async () => {
+                await dry().inputs([ round ]);
+                const before = inputsOf().sessions as Array<{ brief: string, fingerprint: string }>;
+
+                await dry({ version: 'kiro-cli 3.6.0' }).inputs([ round ]);
+                const after = inputsOf().sessions as Array<{ brief: string, fingerprint: string }>;
+
+                expect(after.map(session => session.brief)).toEqual(before.map(session => session.brief));
+                expect(after.filter((session, index) => session.fingerprint === before[index].fingerprint)).toEqual([]);
+                expect(before[0].brief).toMatch(/^[0-9a-f]{64}$/);
+            });
+
+            it("changes a brief's hash when what the judge is given changes", async () => {
+                await dry().inputs([ round ]);
+                const before = (inputsOf().sessions as Array<{ brief: string }>).map(session => session.brief);
+
+                write(join(round, 'runs', 'aaaaaaaa', 'reply.md'), 'I updated the README.\n');
+                await dry().inputs([ round ]);
+
+                const after = (inputsOf().sessions as Array<{ brief: string }>).map(session => session.brief);
+                expect(after.slice(0, 2)).not.toContain(before[0]);
+                expect(after.slice(2)).toEqual(before.slice(2));
+            });
+
+            it("records each brief's rules, its size in bytes, and its project's hashes, or none, with why", async () => {
+                await dry({ rules: [ 'structure', 'timeout' ] }).inputs([ round ]);
+
+                const [ withProject, , withoutProject ] = inputsOf().sessions;
+                expect(withProject.rules).toEqual([ 'structure', 'timeout' ]);
+                expect(withProject.bytes).toBeGreaterThan(0);
+                expect(withProject.project).toEqual({ before: expect.stringMatching(/^sha256:/), after: expect.stringMatching(/^sha256:/) });
+                expect(withProject.withoutProject).toBeNull();
+                expect(withoutProject.project).toBeNull();
+                expect(withoutProject.withoutProject).toContain("its diff doesn't apply");
+            });
+
+            it("records each comparison the sessions feed: the rule, the reviewer's verdict, whether it's held out, and whether the run has its project", async () => {
+                await dry().inputs([ round ]);
+
+                expect(inputsOf().comparisons).toEqual([
+                    { round: 'regression', run: 'aaaaaaaa', rule: 'structure', reviewer: 'pass', heldOut: true, withoutProject: false },
+                    { round: 'regression', run: 'aaaaaaaa', rule: 'timeout', reviewer: 'n/a', heldOut: true, withoutProject: false },
+                    { round: 'regression', run: 'bbbbbbbb', rule: 'structure', reviewer: 'fail', heldOut: true, withoutProject: true },
+                ]);
+            });
+
+            it('refuses two rounds of the same name, as a calibration does', async () => {
+                await expect(dry().inputs([ round, join(root, 'other', 'regression') ]))
+                    .rejects.toThrow('two rounds are named regression');
+            });
+
+            it("refuses a calibration that isn't a dry run without the judge's credential, and writes nothing", async () => {
+                const args = parseArguments([ '--calibrate', '--rounds', round, '--template', template, '--out', join(root, 'out'), '--work', join(root, 'work') ], root);
+
+                await expect(calibrateJudge(args, { config: { ...loadConfig(), ...config }, env: { PATH: '/usr/bin' } }))
+                    .rejects.toThrow('nothing judged: Kiro needs KIRO_API_KEY');
+                expect(existsSync(inputsFile())).toBe(false);
+                expect(existsSync(join(root, 'out', 'calibration'))).toBe(false);
+            });
+
+            it('needs no credential, since it starts no judge', async () => {
+                const args = parseArguments([ '--calibrate', '--dry-run', '--rounds', round, '--template', template, '--out', join(root, 'out'), '--work', join(root, 'work') ], root);
+
+                await calibrateJudge(args, { config: { ...loadConfig(), ...config }, env: { PATH: '/usr/bin' } });
+
+                expect(inputsOf().sessions).toHaveLength(2 * 3);
+            });
+
+            it("leaves no run's rebuilt project behind", async () => {
+                await dry().inputs([ round ]);
+
+                expect(existsSync(join(root, 'work', 'dry-run', 'calibration', 'regression', 'aaaaaaaa'))).toBe(false);
+                expect(existsSync(join(root, 'work', 'dry-run', 'calibration', 'regression', 'bbbbbbbb'))).toBe(false);
+            });
+
+            it("leaves the judge's homes and the projects of a calibration in the same --work as they are, since one may be running", async () => {
+                const home = join(root, 'work', 'homes', 'judge', 'home', 'session-of-a-running-calibration');
+                const project = join(root, 'work', 'calibration', 'regression', 'aaaaaaaa', 'after', 'README.md');
+                write(home, 'its state\n');
+                write(project, 'Node.js 22 or later\n');
+
+                await dry().inputs([ round ]);
+
+                expect(readFileSync(home, 'utf8')).toBe('its state\n');
+                expect(readFileSync(project, 'utf8')).toBe('Node.js 22 or later\n');
+            });
+
+            it("keeps a brief's fingerprint as the calibrations so far have saved it, and hashes the brief without the judge", () => {
+                const rules = [ { id: 'structure', readme: 'R1' }, { id: 'timeout', readme: 'R2' } ];
+                const identity = JudgeIdentity.of('kiro', 'claude-sonnet-5.5', 'kiro-cli 3.5.0');
+                const withProject = JudgeBrief.of({
+                    request: 'Do it', diff: 'diff --git a/x b/x\n', reply: 'Done, see .kiro/skills/serenity-js-screenplay/SKILL.md', rules, exercised: [ 'timeout' ],
+                    reference: new Map([ [ 'spec/a.ts', 'x' ] ]), project: StartingProject.of('/p', 'v', { before: 'sha256:a', after: 'sha256:b' }),
+                }, harnessBlinding());
+                const withoutProject = JudgeBrief.of({ request: 'Do it', diff: 'd', reply: '', rules, exercised: [], reference: new Map() }, harnessBlinding());
+
+                // the fingerprints main's harness gives these briefs, which every saved session is reused by
+                expect(withProject.fingerprint(identity, JudgePrompt.forProject()).toJSON()).toBe('e3b715e09bf7d6206082c688a123f605cb6cc4fc8d87241ba047d4295d269fb7');
+                expect(withoutProject.fingerprint(identity, JudgePrompt.forDiffAlone()).toJSON()).toBe('6a4474b51e14a6ce33ff3bbae4e706782d3fd56bc54bed2977ac553e87859655');
+                expect(withProject.hash(JudgePrompt.forProject())).toBe('de9379503c4669d81056fca2f6e0229ee88f588d8c54b668a6d983c37e571817');
+                expect(withoutProject.hash(JudgePrompt.forDiffAlone())).toBe('19cc54dd29c70e6bdf3cc4d2c76ae1b51378d43bde8a8abae4f897e0021376e5');
+                expect(withProject.bytes()).toBe(254);
+            });
+
+            it("changes a brief's hash when the project the run started from changes", async () => {
+                await dry().inputs([ round ]);
+                const before = inputsOf().sessions[0];
+
+                write(join(template, 'LICENSE'), 'Apache-2.0\n');
+                git(template, 'add', '--all');
+                git(template, 'commit', '--quiet', '--message', 'a licence');
+                write(join(round, 'conditions.json'), JSON.stringify({ shared: { template: { commit: git(template, 'rev-parse', 'HEAD') }, apiServer: { port: 4170 } }, agents: {} }));
+                await dry().inputs([ round ]);
+
+                const after = inputsOf().sessions[0];
+                expect(after.project.before).not.toBe(before.project.before);
+                expect(after.brief).not.toBe(before.brief);
+            });
+
+            it("holds out a reviewer's verdict on a rule unless the guide cites its run under that rule", async () => {
+                // review-guide.md cites 3cf1d4ac under structure, and under no section that names timeout
+                const mapping = JSON.parse(readFileSync(join(round, 'mapping.json'), 'utf8'));
+                write(join(round, 'mapping.json'), JSON.stringify([ ...mapping, { id: '3cf1d4ac', agent: 'kiro', layout: 'b', request: '8-control', repeat: 1 } ]));
+                write(join(round, 'review', 'scores.json'), JSON.stringify({ '3cf1d4ac': { structure: 'pass', timeout: 'pass' } }));
+                write(join(round, 'runs', '3cf1d4ac', 'diff.patch'), readFileSync(join(round, 'runs', 'aaaaaaaa', 'diff.patch'), 'utf8'));
+
+                await dry().inputs([ round ]);
+
+                expect(inputsOf().comparisons).toEqual([
+                    { round: 'regression', run: '3cf1d4ac', rule: 'structure', reviewer: 'pass', heldOut: false, withoutProject: false },
+                    { round: 'regression', run: '3cf1d4ac', rule: 'timeout', reviewer: 'pass', heldOut: true, withoutProject: false },
+                ]);
+            });
+        });
+
         describe('with a specs directory', () => {
 
             let specs: string;
@@ -989,8 +1170,8 @@ describe('calibrating the judge', () => {
                 return { spawn, given };
             }
 
-            const withSpecs = (spawn: Spawn, rules?: string[]) => calibrationOf(
-                { template, out: join(root, 'out'), work: join(root, 'work'), rules, specs },
+            const withSpecs = (spawn: Spawn, rules?: string[], dryRun = false) => calibrationOf(
+                { template, out: join(root, 'out'), work: join(root, 'work'), rules, specs, dryRun },
                 { config, env: { PATH: '/usr/bin', KIRO_API_KEY: 'k' }, spawn, version: 'kiro-cli 3.5.0', protocol: new CalibrationProtocol({ sessionsPerRun: 2 }), filesystem: nodeFilesystem(), log: () => {} },
             );
             const ofExamples = (given: Given[]) => given.filter(session => session.prompt === JudgePrompt.forExample().text);
@@ -1062,6 +1243,34 @@ describe('calibrating the judge', () => {
                 const markdown = readFileSync(files.markdown, 'utf8');
                 expect(markdown).toContain('It covers every rule of the specs directory.');
                 expect(markdown).toContain('- **rules/descriptive-names/fail/one-letter-names** (wrong): it should fail, and the judge says pass');
+            });
+
+            it("writes, in a dry run, what each example's sessions would be given, under the examples' key, with the fingerprints their sessions are saved with", async () => {
+                const never: Spawn = async () => {
+                    throw new Error('the dry run started the judge');
+                };
+                const files = new CalibrationFiles(join(root, 'out'), nodeFilesystem());
+
+                await withSpecs(never, undefined, true).inputs([ round ]);
+                expect(readdirSync(join(root, 'work', 'dry-run', 'calibration', 'examples'), { recursive: true }).filter(entry => /\/(before|after)$/.test(String(entry)))).toEqual([]);
+                const sessions = JSON.parse(readFileSync(files.inputs, 'utf8')).sessions as Array<{ round: string, run: string, repeat: number, fingerprint: string, rules: string[] }>;
+
+                const examples = sessions.filter(session => session.round === 'examples');
+                expect(examples.map(session => `${ session.run } ${ session.repeat } ${ session.rules.join() }`)).toEqual([
+                    'structure/pass/keeps-greetings-together.ts 1 structure', 'structure/pass/keeps-greetings-together.ts 2 structure',
+                    'structure/fail/scatters-greetings 1 structure', 'structure/fail/scatters-greetings 2 structure',
+                    'descriptive-names/pass/names-the-greeting.ts 1 descriptive-names', 'descriptive-names/pass/names-the-greeting.ts 2 descriptive-names',
+                    'descriptive-names/fail/one-letter-names 1 descriptive-names', 'descriptive-names/fail/one-letter-names 2 descriptive-names',
+                    'descriptive-names/n-a/names-nothing.ts 1 descriptive-names', 'descriptive-names/n-a/names-nothing.ts 2 descriptive-names',
+                ]);
+
+                await withSpecs(specsJudge().spawn).run([ round ]);
+                expect(readdirSync(join(root, 'work', 'calibration', 'examples'), { recursive: true }).filter(entry => /\/(before|after)$/.test(String(entry)))).toEqual([]);
+                for (const { round: name, run: id, repeat, fingerprint } of sessions) {
+                    expect(JSON.parse(readFileSync(join(files.sessions.output({ round: name, run: id, repeat }), 'session.json'), 'utf8')).fingerprint).toBe(fingerprint);
+                }
+                // and the judge judged no session the dry run didn't list
+                expect(savedSessionsIn(join(root, 'out'))).toEqual(sessions.map(({ round: name, run: id, repeat }) => `${ name }/${ id }/${ repeat }`).sort());
             });
 
             it('keeps the sessions of the examples under a key of their own, and resumes them as it does the runs\'', async () => {
