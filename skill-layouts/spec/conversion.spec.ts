@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -198,6 +198,12 @@ describe('converting a recorded round', () => {
         write(join(original, 'pilot', 'runs', 'aaaa0001', 'result.json'), JSON.stringify(originalResult('aaaa0001', { checksRescored: '2026-11-18T14:38:58.031Z', newField: 1 })));
 
         expect(() => convertRound(original, out, context())).toThrow("run aaaa0001's result.json has newField, which the conversion doesn't know what to do with");
+    });
+
+    it('refuses a link in the round, whose target the manifest would leave out', () => {
+        symlinkSync(join(original, 'pilot', 'summary.json'), join(original, 'pilot', 'runs', 'aaaa0001', 'linked.json'));
+
+        expect(() => convertRound(original, out, context())).toThrow(`${ join(original, 'pilot', 'runs', 'aaaa0001', 'linked.json') } is a link, which the conversion doesn't follow, and the manifest would leave out`);
     });
 
     it.each([

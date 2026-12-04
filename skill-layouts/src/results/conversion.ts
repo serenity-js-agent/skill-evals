@@ -17,7 +17,7 @@ import type { Request } from '../requests.ts';
 import { Results } from '../results.ts';
 import { asVerdict, type PlannedRun as OriginalRun } from '../review.ts';
 import type { RunRecord as OriginalRecord } from '../runs.ts';
-import { validated } from '../schemas/problems.ts';
+import { parseJson, validated } from '../schemas/problems.ts';
 import type { SkillDirectories } from '../skill-directories.ts';
 import type { Specs } from '../specs.ts';
 import { ResultsDirectory } from './results-directory.ts';
@@ -76,8 +76,14 @@ const DROPPED = new Set([ 'checksRescored' ]);
 
 const sha256Of = (file: string) => `sha256:${ createHash('sha256').update(readFileSync(file)).digest('hex') }`;
 
+/** A directory's files, at any depth, relative to it; it refuses a link, which would leave its target out of the manifest */
 function filesIn(directory: string): string[] {
-    return readdirSync(directory, { recursive: true, withFileTypes: true })
+    const entries = readdirSync(directory, { recursive: true, withFileTypes: true });
+    const link = entries.find(entry => entry.isSymbolicLink());
+    if (link) {
+        throw new Error(`${ join(link.parentPath, link.name) } is a link, which the conversion doesn't follow, and the manifest would leave out`);
+    }
+    return entries
         .filter(entry => entry.isFile())
         .map(entry => relative(directory, join(entry.parentPath, entry.name)).split(sep).join('/'))
         .sort();
@@ -169,11 +175,12 @@ export function convertRound(original: string, out: string, context: ConversionC
     if (recorded?.shared.serenityJs?.commit === undefined || recorded.shared.template?.commit === undefined || recorded.shared.apiServer === undefined) {
         throw new Error(`${ mode }'s conditions.json doesn't record serenity-js's commit, the template's and the local API server's port, which the converted conditions.json has to`);
     }
-    const fixtures = existsSync(join(mode, 'fixtures.json')) ? JSON.parse(readFileSync(join(mode, 'fixtures.json'), 'utf8')) as { serenityJs?: { clone?: unknown } } : {};
-    const clone = typeof fixtures.serenityJs?.clone === 'string' ? fixtures.serenityJs.clone : 'serenity-js';
+    const fixturesFile = join(mode, 'fixtures.json');
+    const fixtures = existsSync(fixturesFile) ? parseJson(readFileSync(fixturesFile, 'utf8'), fixturesFile) as { serenityJs?: { clone?: unknown } } | null : undefined;
+    const clone = typeof fixtures?.serenityJs?.clone === 'string' ? fixtures.serenityJs.clone : 'serenity-js';
     // the reviewer's verdicts on a run without a result, which no results directory would keep
     const converted = new Set(plan.filter(run => (LAYOUTS as readonly string[]).includes(run.layout) && store.hasResult(run.id)).map(run => run.id));
-    const lost = Object.entries(scores).filter(([ id ]) => ! converted.has(id)).flatMap(([ id, verdicts ]) => Object.entries(verdicts).filter(([ , value ]) => value).map(([ item ]) => `${ id }'s ${ item }`));
+    const lost = Object.entries(scores).filter(([ id ]) => ! converted.has(id)).flatMap(([ id, verdicts ]) => Object.entries(verdicts).filter(([ item, value ]) => asVerdict(value, `${ item } of run ${ id }`)).map(([ item ]) => `${ id }'s ${ item }`));
     if (lost.length > 0) {
         throw new Error(`the reviewer gave verdicts on runs without a result, which the conversion would lose: ${ lost.join(', ') }`);
     }

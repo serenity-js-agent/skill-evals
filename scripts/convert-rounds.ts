@@ -5,7 +5,7 @@
 // Each <round> is a round's directory, with its results in pilot/; it's converted into <out>/<round's name>/, a
 // results directory for each layout, with manifest.json, which lists every original file and what became of it. The
 // specs are those the requests became: the conversion refuses them unless each request is its case.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -69,7 +69,16 @@ for (const round of positionals.map(path => resolve(path))) {
     if (existsSync(converted)) {
         throw new Error(`${ converted } exists: give the conversion an --out without the round in it`);
     }
-    const { layouts, manifest } = convertRound(round, converted, context);
+    const { layouts, manifest } = (() => {
+        try {
+            return convertRound(round, converted, context);
+        }
+        catch (error) {
+            // a refused round leaves nothing half converted, so it can be converted again once it's fixed
+            rmSync(converted, { recursive: true, force: true });
+            throw error;
+        }
+    })();
     const counts = (as: string) => manifest.filter(entry => entry.as === as).length;
     console.log(`${ basename(round) }: ${ Object.entries(layouts).map(([ layout, runs ]) => `${ layout } ${ runs }`).join(', ') } runs; of its ${ manifest.length } files, ${ counts('converted') } converted, ${ counts('copied') } copied, ${ counts('originals only') } in the originals only: ${ converted }`);
 }
