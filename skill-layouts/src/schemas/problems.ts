@@ -19,10 +19,13 @@ function pathOf(path: readonly PropertyKey[]): string {
         : rendered ? `${ rendered }.${ String(key) }` : String(key), '');
 }
 
-/** The fields of the object schema at `path` in `schema`, where there is one, to list what an object takes. */
+/** The fields of the object schema at `path` in `schema`, or the keys of a record of an enum's, to list what an object takes. */
 function fieldsAt(schema: z.ZodType, path: readonly PropertyKey[]): string[] {
     const unwrapped = schema instanceof z.ZodNullable || schema instanceof z.ZodOptional ? schema.unwrap() as z.ZodType : schema;
     if (path.length === 0) {
+        if (unwrapped instanceof z.ZodRecord && unwrapped.keyType instanceof z.ZodEnum) {
+            return unwrapped.keyType.options.map(String);
+        }
         return unwrapped instanceof z.ZodObject ? Object.keys(unwrapped.shape) : [];
     }
     const [ key, ...rest ] = path;

@@ -3,6 +3,7 @@
 // projects/<project>/ is a starting project, with its project.json, and the fixture/ copied over its template; and
 // rules/<rule>/ is a rule, as rules.ts reads it. Specs.read loads one, and validate says everything that's wrong with
 // it, each problem with its file, without a template, a checkout or the network.
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
@@ -340,6 +341,22 @@ export class Specs {
         this.rules = rules;
         this.problems = problems;
         this.diff = diff;
+    }
+
+    /**
+     * The hash of each case's request, by `hashOf`'s hashes of what makes it: its prompt, its reference solution and
+     * its starting project. Two results whose cases have the same request hash were made from the same request.
+     */
+    requestHashes(hashOf: (path: string) => string): Record<string, string> {
+        return Object.fromEntries([ ...this.cases.values() ].map(each => {
+            const directory = join(this.directory, 'cases', each.name);
+            const parts = [
+                `prompt.md ${ hashOf(join(directory, 'prompt.md')) }`,
+                `expected ${ hashOf(each.expected) }`,
+                `project ${ hashOf(join(this.directory, 'projects', each.definition.project)) }`,
+            ];
+            return [ each.name, `sha256:${ createHash('sha256').update(`${ parts.join('\n') }\n`).digest('hex') }` ];
+        }));
     }
 
     /**

@@ -101,7 +101,7 @@ From the repository's root:
 ```bash
 pnpm run eval:skill-layouts -- --validate --specs ~/Projects/my-specs
 pnpm run eval:skill-layouts -- --check-references --specs ~/Projects/my-specs --serenity-js ~/Projects/serenity-js --out ~/skill-layouts
-pnpm run eval:skill-layouts -- --calibrate --dry-run --rounds "$HOME/rounds/focus/pilot,$HOME/rounds/regression/pilot" \
+pnpm run eval:skill-layouts -- --calibrate --dry-run --rounds "$HOME/rounds/skill-layouts-focus,$HOME/rounds/skill-layouts-regression" \
     --specs ~/Projects/my-specs --template ~/Projects/serenity-js-mocha-template --out ~/skill-layouts-calibration
 ```
 
@@ -197,8 +197,8 @@ For each run, the harness records:
 - **With 33 runs per layout per agent, smaller differences are noise.** Every percentage is reported with the counts
   behind it, and conventions are reported for the correct runs on their own too
 
-`src/summary.ts` applied the rule, until the rule's code was deleted with the evaluation; the summary's counts are still
-there. Where the rule left room, it read it like this:
+`src/summary.ts` applied the rule, until the rule's code was deleted with the evaluation; `src/results/summary.ts`
+still computes the statistics it read. Where the rule left room, it read it like this:
 
 - **Being correct 10 percentage points less often than another layout, in either agent, takes a layout out of the
   running,** rather than only stopping it from winning against that one layout
@@ -274,7 +274,7 @@ against the checklist. The judge's verdicts don't count anywhere until they've b
 by item, on the rounds the reviewer scored. `--calibrate` makes that comparison. Nothing else uses the judge yet.
 
 ```bash
-pnpm run eval:skill-layouts -- --calibrate --rounds "$HOME/rounds/focus/pilot,$HOME/rounds/copilot-check/pilot,$HOME/rounds/regression/pilot" \
+pnpm run eval:skill-layouts -- --calibrate --rounds "$HOME/rounds/skill-layouts-focus,$HOME/rounds/skill-layouts-copilot-check,$HOME/rounds/skill-layouts-regression" \
     --template ~/Projects/serenity-js-mocha-template --out ~/skill-layouts-calibration
 ```
 
@@ -282,14 +282,18 @@ With `--specs`, it judges a [specs directory](#specs-directories)'s rules instea
 of the rules the judge scores too:
 
 ```bash
-pnpm run eval:skill-layouts -- --calibrate --rounds "$HOME/rounds/focus/pilot,$HOME/rounds/regression/pilot" \
+pnpm run eval:skill-layouts -- --calibrate --rounds "$HOME/rounds/skill-layouts-focus,$HOME/rounds/skill-layouts-regression" \
     --specs ~/Projects/my-specs --template ~/Projects/serenity-js-mocha-template --out ~/skill-layouts-calibration-specs
 ```
 
 `--rounds` takes the results of rounds the reviewer scored, separated by commas, so name each with `$HOME` or an
-absolute path: a shell expands `~` only at the start of a word, so only the first round's would be. Each is a mode's
-directory, with its `mapping.json`, `conditions.json`, `review/scores.json` and `runs/`. The round's name is its directory's, or its parent's for a mode,
-such as `focus` for `focus/pilot`. `--template` is a clone of the template with the rounds' commits. The judge is the
+absolute path: a shell expands `~` only at the start of a word, so only the first round's would be. Each is a round in
+the [results format](#the-results-format): a results directory, or a directory of them, one for each condition, as a
+converted round of the layouts evaluation has one for each layout. The round's name is its directory's, which its
+sessions are kept under, such as `skill-layouts-focus`. The rounds as the layouts evaluation recorded them, with their
+`mapping.json`, are refused: [convert them](#converting-the-recorded-rounds) first. Every results directory of a round
+has to record the same template commit and the same port of the local API server, in its `conditions.json`.
+`--template` is a clone of the template with the rounds' commits. The judge is the
 agent and model `config.json` pins in `judge`, Kiro with `claude-sonnet-5.5`, so it needs `KIRO_API_KEY`.
 
 ### What the judge is given
@@ -344,7 +348,7 @@ may say there's none, and that the change is then scored against the rules alone
 as a run's are; the request and the projects aren't, as a run's aren't, so a rule's example shouldn't name a skill it
 wants kept from the judge. An example's sessions are kept, and reused by fingerprint, as a run's are, in
 `<out>/calibration/sessions/examples/<rule>/<verdict>/<example>/<n>/`. So `--calibrate` refuses a round named
-`examples`, in any case, or a mode of one, such as `examples/pilot`, with or without `--specs`, since its sessions would
+`examples`, in any case, with or without `--specs`, since its sessions would
 be kept in the same directories. Nor does it take two rounds whose names differ only in case, which a filesystem that
 ignores case, as macOS's does by default, would keep in one directory.
 
@@ -433,8 +437,8 @@ A stopped calibration resumes from them. Every session gets a fresh `KIRO_HOME`.
 
 ### What it costs
 
-The three recorded rounds have 56 reviewed runs, with 518 verdicts once the 28 on `reuses-existing-helpers` are in
-their `scores.json`, of which 474 are held out, so a calibration is 168 sessions, plus any retries. Each session reads
+The three recorded rounds have 56 reviewed runs, with 518 verdicts, the 28 on `reuses-existing-helpers` included, of
+which 474 are held out, so a calibration is 168 sessions, plus any retries. Each session reads
 up to 27 rules and a diff and writes one file. The agents' runs of the
 focus round took 0.7 to 1.3 credits and 30 to 50 seconds each. A judge's session does less, so expect roughly 0.5 to
 1.5 credits each, 85 to 250 credits in all, and a few hours, since the sessions run one at a time.
@@ -515,6 +519,64 @@ the verdicts `conventions.ts` gave, and the 68 runs' streams gave the skill read
 are of the focus round's request 9, made before `CalculationJobs` moved to `system-under-test/`, so their diffs apply
 to no version of the fixture. With `--check-references --specs`, every case's reference passed, and every one but the
 control's, which has no expected value, failed with its expected value made wrong.
+
+## The results format
+
+A results directory holds the runs of one condition: one build of the packages, with or without their skills. A round
+with more than one condition is a directory of results directories, one for each:
+
+```
+<results>/
+├── plan.json            the runs: [{ id, agent, case, repeat, order }], order being each run's place in the round
+├── conditions.json      what the runs evaluated
+├── reviews.json         the reviewer's verdicts, when someone reviewed the runs
+├── lockfiles/<template>/package-lock.json
+├── summary.json  summary.md
+└── runs/<id>/
+    ├── result.json      the run
+    └── stream.jsonl  agent.log  diff.patch  reply.md  server.jsonl  tsc.log  test.log  test.<n>.log
+```
+
+`src/results/schemas.ts` defines each file as a zod schema, and every field is required: a value only some runs have
+is a list, or `null` with a meaning, such as `usage.tokens` for an agent that reports none. A run's `result.json` has
+its outcome and its checks' exit codes; its `trace`, what the agent's stream says it did, with the skill files it read;
+its `usage`, in the units its agent reports; its `loading`, a verdict, n/a where the packages shipped no skills; and
+its `verdicts`, rule by rule, with what gave each. `conditions.json` records where the packages came from, with each
+tarball's integrity hash, whether they shipped their skills, and the names the judge's inputs hide; the specs' commit,
+and each case's request hash, of its prompt, its reference solution and its project; and the templates' commits, the
+lockfiles' hashes, the local API server's port and each agent's model and version. `reviews.json` holds only the
+verdicts the reviewer gave, each with `heldOut`, false where the review's guide cites the run under that rule.
+
+A file that doesn't pass its schema is refused, with each problem named by its path and the file, as the harness
+names every problem in the files it reads. The summary reports each agent's statistics, as the layouts evaluation's did
+for each layout, with the reviewer's verdict over the patterns' for every rule they gave one on.
+
+### Converting the recorded rounds
+
+The rounds the layouts evaluation recorded are converted into the results format, once, with
+`scripts/convert-rounds.ts`, from a specs directory whose cases are the requests the rounds were run with:
+
+```bash
+node scripts/convert-rounds.ts --specs ~/Projects/my-specs --out ~/rounds ~/skill-layouts-focus ~/skill-layouts-regression
+```
+
+Each round's `pilot/` becomes `<out>/<round>/<layout>/`, a results directory for each layout the round ran, with its
+runs that have a result. The runs' streams, logs, diffs and replies are copied byte for byte, `result.json` is
+rewritten in the new shape, and `review/scores.json` becomes each layout's `reviews.json`. The review packets, the
+results from before a reparse, the earlier scores and summaries, and `compare.md` stay in the originals only.
+`<out>/<round>/manifest.json` lists every original file once, with its SHA-256, and what became of it.
+
+The conversion refuses to convert anything unless each request is its case: its prompt is the case's `prompt.md`, its
+fixture is its project's `fixture/`, its reference solution is `expected/`, and the checklist's items it exercises are
+the case's rules. That's what makes the request hashes in the converted `conditions.json` true of the runs. It
+refuses a run whose stream, parsed again, doesn't give the skill reads its `result.json` recorded, and checks every
+file it writes against its schema.
+
+On the three rounds the reviewer scored, `--calibrate --dry-run` gives the judge the same briefs, with the same
+fingerprints and held-out verdicts, from the converted rounds as from the originals. The converted summaries have the
+same statistics as `--summarise` gave the originals, but for the conventions of focus's four layouts and regression's
+two: they count the reviewer's verdicts on `reuses-existing-helpers`, 28 fails, which the old summary left out,
+since the runs' checks predate the item.
 
 ## Options
 

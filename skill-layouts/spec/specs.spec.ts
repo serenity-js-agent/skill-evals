@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { run } from '../src/child-processes.ts';
 import { parseArguments, validateSpecs } from '../src/cli.ts';
+import { hashOf } from '../src/conditions.ts';
 import { Verdict } from '../src/judging/verdict.ts';
 import { gitDirectoryDiff } from '../src/rules.ts';
 import { Specs } from '../src/specs.ts';
@@ -14,6 +15,39 @@ const FIXTURE = join(import.meta.dirname, 'fixtures', 'specs');
 const read = (directory: string) => Specs.read(directory, gitDirectoryDiff(run));
 
 describe('a specs directory', () => {
+
+    describe("its cases' requests", () => {
+
+        let copy: string;
+
+        beforeEach(() => {
+            copy = join(mkdtempSync(join(tmpdir(), 'skill-layouts-requests-')), 'specs');
+            cpSync(FIXTURE, copy, { recursive: true });
+        });
+        afterEach(() => rmSync(dirname(copy), { recursive: true, force: true }));
+
+        const hashes = () => read(copy).requestHashes(hashOf);
+
+        it("hash each case's prompt, reference solution and starting project, and nothing else of the specs", () => {
+            const before = hashes();
+            writeFileSync(join(copy, 'rules', 'strict-equality', 'README.md'), 'changed\n');
+
+            expect(Object.keys(before)).toEqual([ 'greet-a-visitor' ]);
+            expect(before['greet-a-visitor']).toMatch(/^sha256:[\da-f]{64}$/);
+            expect(hashes()).toEqual(before);
+        });
+
+        it.each([
+            [ 'its prompt', 'cases/greet-a-visitor/prompt.md' ],
+            [ 'its reference solution', 'cases/greet-a-visitor/expected/src/greeting.ts' ],
+            [ 'its project', 'projects/greeter/project.json' ],
+        ])('change when %s changes', (_, file) => {
+            const before = hashes();
+            writeFileSync(join(copy, file), `${ readFileSync(join(copy, file), 'utf8') } `);
+
+            expect(hashes()['greet-a-visitor']).not.toBe(before['greet-a-visitor']);
+        });
+    });
 
     describe('as the made-up one has it', () => {
 
