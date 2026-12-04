@@ -94,18 +94,16 @@ export class RecordedRound {
 export class RecordedRounds {
 
     private readonly items: readonly string[];
-    private readonly defaultPort: number;
 
-    /** For the checklist's `items`, in its order; a round without its port recorded had the local API server on `defaultPort` */
-    constructor({ items, defaultPort }: { items: readonly string[], defaultPort: number }) {
+    /** For the checklist's `items`, in its order */
+    constructor({ items }: { items: readonly string[] }) {
         this.items = items;
-        this.defaultPort = defaultPort;
     }
 
     /**
      * The round whose results are in `directory`, with the runs the reviewer scored at least one item of, in the plan's
      * order. It refuses a verdict that isn't one, a reviewed run without its diff, and a round that doesn't record the
-     * template's commit, naming the round.
+     * template's commit or the local API server's port, naming the round.
      */
     read(directory: string, name: string = RecordedRound.nameOf(directory)): RecordedRound {
         const results = new Results(directory);
@@ -129,6 +127,9 @@ export class RecordedRounds {
         if (! conditions?.shared?.template?.commit) {
             throw new Error(`${ name }'s conditions.json doesn't record the template's commit, which the runs started from`);
         }
-        return RecordedRound.of({ name, reviewedRuns, templateCommit: conditions.shared.template.commit, port: conditions.shared.apiServer?.port ?? this.defaultPort });
+        if (conditions.shared.apiServer === undefined) {
+            throw new Error(`${ name }'s conditions.json doesn't record the local API server's port, which the URLs the runs were given name`);
+        }
+        return RecordedRound.of({ name, reviewedRuns, templateCommit: conditions.shared.template.commit, port: conditions.shared.apiServer.port });
     }
 }
