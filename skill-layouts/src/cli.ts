@@ -5,7 +5,7 @@
 // Checks a specs directory, and the references of its cases, and calibrates the judge on the rounds the reviewer
 // scored. The layouts evaluation that ran the agents is gone; see the README next to this directory's src/.
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -318,7 +318,7 @@ export function calibrationOf(args: Pick<Arguments, 'template' | 'out' | 'work' 
         ...(args.rules ? { rules: args.rules } : {}),
         ...(specs ? { specs } : {}),
         requests: new Map([ ...requests, ...heldBack ].map(request => [ request.id, request ])),
-        rounds: new RecordedRounds({ items }),
+        rounds: new RecordedRounds({ items, filesystem }),
         references: { filesOf: request => withoutMarkers(referenceFilesOf(request)) },
         projects: new ProjectBuilder(commands, hashOf, filesystem),
         fixtures: new FixtureHistory(evalRoot, commands, filesystem),
@@ -343,11 +343,6 @@ export async function calibrateJudge(args: Arguments, { config = loadConfig(), e
     // a dry run starts no judge, so it needs no credential
     if (problem && ! args.dryRun) {
         throw new Error(`nothing judged: ${ problem }`);
-    }
-    for (const round of args.rounds) {
-        if (! existsSync(join(round, 'mapping.json'))) {
-            throw new Error(`${ round } isn't a round's results: it has no mapping.json`);
-        }
     }
     const filesystem = nodeFilesystem();
     const calibration = calibrationOf(args, { config, env, spawn: spawnWithTimeout, version: versionOf(adapter), protocol: new CalibrationProtocol(), filesystem, log });

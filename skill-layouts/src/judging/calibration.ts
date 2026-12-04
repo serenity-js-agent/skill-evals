@@ -139,8 +139,8 @@ export class Calibration {
         const comparisons: Comparison[] = [];
         const sessions: JudgeSession[] = [];
         const withoutProject: RunWithoutProject[] = [];
-        for (const directory of roundDirectories) {
-            const round = this.dependencies.rounds.read(directory);
+        // every round is read before anything is judged, so one that can't be stops the calibration before it spends anything
+        for (const round of roundDirectories.map(directory => this.dependencies.rounds.read(directory))) {
             // a run the reviewer scored on none of the rules judged has nothing to compare, so it isn't judged
             const reviewed = round.reviewedRuns.filter(run => this.judged.some(rule => run.verdicts.has(rule)));
             log(`${ round.name }: ${ reviewed.length } reviewed runs`);
@@ -175,8 +175,7 @@ export class Calibration {
         this.checkRoundNames(roundDirectories);
         const sessions: SessionInput[] = [];
         const comparisons: ComparisonInput[] = [];
-        for (const directory of roundDirectories) {
-            const round = this.dependencies.rounds.read(directory);
+        for (const round of roundDirectories.map(directory => this.dependencies.rounds.read(directory))) {
             // a run the reviewer scored on none of the rules judged has nothing to compare, so it isn't judged
             const reviewed = round.reviewedRuns.filter(run => this.judged.some(rule => run.verdicts.has(rule)));
             log(`${ round.name }: ${ reviewed.length } reviewed runs`);
@@ -327,9 +326,9 @@ export class Calibration {
      */
     private briefOfRun(round: RecordedRound, run: ReviewedRun, withoutProject: RunWithoutProject[]): { brief: JudgeBrief, judge: Judge, scratch: string, hasProject: boolean } {
         const { requests, references, checklist, judge, work, blinding } = this.dependencies;
-        const request = requests.get(run.run.request);
+        const request = requests.get(run.run.case);
         if (! request) {
-            throw new Error(`run ${ run.id }, in ${ round.name }, is of ${ run.run.request }, which requests.json doesn't have`);
+            throw new Error(`run ${ run.id }, in ${ round.name }, is of the case ${ run.run.case }, which requests.json doesn't have`);
         }
         const scratch = join(work, 'calibration', round.name, run.id);
         const project = this.startingProject(round, run, request, scratch, withoutProject);

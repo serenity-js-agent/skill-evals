@@ -1,11 +1,12 @@
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { urlsOf } from '../api-server.ts';
 import { fillInUrls, promptFor, type Request } from '../requests.ts';
-import { Results } from '../results.ts';
-import type { PlannedRun } from '../review.ts';
+import { ResultsDirectory } from '../results/results-directory.ts';
+import type { PlannedRun } from '../results/schemas.ts';
 import type { Blinding } from '../shell/blinding.ts';
 import { JudgeBrief, type JudgeRule } from './brief.ts';
+import type { Filesystem } from './filesystem.ts';
 import type { StartingProject } from './starting-project.ts';
 import { Verdict } from './verdict.ts';
 
@@ -67,11 +68,9 @@ export class ReviewedRun {
 /** A round the reviewer scored: its name, the runs they reviewed, and the template commit and port the runs had. */
 export class RecordedRound {
 
-    private static readonly modes = /^(pilot|full|smoke|held-back-.+)$/;
-
-    /** A round's name: its directory's, or, for a mode's results such as `<round>/pilot`, the round's. */
+    /** A round's name: its directory's, which the calibration's sessions are kept under. */
     static nameOf(directory: string): string {
-        return RecordedRound.modes.test(basename(directory)) ? basename(dirname(directory)) : basename(directory);
+        return basename(directory);
     }
 
     static of({ name, reviewedRuns, templateCommit, port }: { name: string, reviewedRuns: readonly ReviewedRun[], templateCommit: string, port: number }): RecordedRound {
@@ -91,46 +90,77 @@ export class RecordedRound {
     }
 }
 
-/** Reads the rounds the reviewer scored, for the checklist's items, from their results. */
+export type RoundsFilesystem = Pick<Filesystem, 'readFile' | 'writeFile' | 'exists' | 'entriesUnder'>;
+
+/**
+ * Reads the rounds the reviewer scored, for the checklist's items. A round is a results directory, or a directory of
+ * them, one for each condition its runs were made in, as a converted round of the layouts evaluation has one for
+ * each layout.
+ */
 export class RecordedRounds {
 
     private readonly items: readonly string[];
+    private readonly filesystem: RoundsFilesystem;
 
     /** For the checklist's `items`, in its order */
-    constructor({ items }: { items: readonly string[] }) {
+    constructor({ items, filesystem }: { items: readonly string[], filesystem: RoundsFilesystem }) {
         this.items = items;
+        this.filesystem = filesystem;
     }
 
     /**
-     * The round whose results are in `directory`, with the runs the reviewer scored at least one item of, in the plan's
-     * order. It refuses a verdict that isn't one, a reviewed run without its diff, and a round that doesn't record the
-     * template's commit or the local API server's port, naming the round.
+     * The round in `directory`, with the runs the reviewer gave a verdict on at least one item of, in the round's
+     * order. It refuses a directory that isn't a round, a reviewed run without its diff, and a round whose results
+     * directories don't record one template commit and one local API server's port, naming the round.
      */
     read(directory: string, name: string = RecordedRound.nameOf(directory)): RecordedRound {
-        const results = new Results(directory);
-        const scores = results.scores();
-        const reviewedRuns = results.plan().flatMap(planned => {
-            const verdicts = new Map(this.items.flatMap(item => {
-                const verdict = Verdict.fromReview(scores[planned.id]?.[item as never], `${ item } of run ${ planned.id }, in ${ name }`);
-                return verdict ? [ [ item, verdict ] as const ] : [];
-            }));
-            if (verdicts.size === 0) {
-                return [];
+        const resultsDirectories = this.resultsDirectoriesIn(directory).map(path => new ResultsDirectory(path, this.filesystem));
+        const reviewedRuns = resultsDirectories
+            .flatMap(results => {
+                const reviews = results.reviews();
+                return (results.plan() ?? []).map(planned => ({ results, planned, review: reviews[planned.id] ?? {} }));
+            })
+            .sort((one, other) => one.planned.order - other.planned.order)
+            .flatMap(({ results, planned, review }) => {
+                const verdicts = new Map(this.items.flatMap(item => review[item] ? [ [ item, Verdict.of(review[item].verdict) ] as const ] : []));
+                if (verdicts.size === 0) {
+                    return [];
+                }
+                const diff = results.readRun(planned.id, 'diff');
+                if (diff === undefined) {
+                    throw new Error(`run ${ planned.id }, in ${ name }, was reviewed, but has no diff.patch`);
+                }
+                return [ ReviewedRun.of({ round: name, run: planned, verdicts, diff, reply: results.readRun(planned.id, 'reply') ?? '' }) ];
+            });
+        const conditions = resultsDirectories.map(results => {
+            const recorded = results.conditions();
+            if (recorded === undefined) {
+                throw new Error(`${ name }'s ${ results.directory } has no conditions.json, which records the template's commit and the local API server's port the runs had`);
             }
-            const files = results.run(planned.id);
-            const diff = files.read('diff');
-            if (diff === undefined) {
-                throw new Error(`run ${ planned.id }, in ${ name }, was reviewed, but has no diff.patch`);
-            }
-            return [ ReviewedRun.of({ round: name, run: planned, verdicts, diff, reply: files.read('reply') ?? '' }) ];
+            return recorded;
         });
-        const conditions = results.conditions();
-        if (! conditions?.shared?.template?.commit) {
-            throw new Error(`${ name }'s conditions.json doesn't record the template's commit, which the runs started from`);
+        const commits = [ ...new Set(conditions.flatMap(recorded => Object.values(recorded.templates))) ];
+        if (commits.length !== 1) {
+            throw new Error(`${ name }'s runs started from ${ commits.length === 0 ? 'no template commit' : `${ commits.length } template commits, ${ commits.join(', ') }` }, as their conditions.json record them, and a round is rebuilt from one`);
         }
-        if (conditions.shared.apiServer === undefined) {
-            throw new Error(`${ name }'s conditions.json doesn't record the local API server's port, which the URLs the runs were given name`);
+        const ports = [ ...new Set(conditions.map(recorded => recorded.apiServer.port)) ];
+        if (ports.length !== 1) {
+            throw new Error(`${ name }'s runs had the local API server on ${ ports.length } ports, ${ ports.join(', ') }, as their conditions.json record them, and the URLs the runs were given name one`);
         }
-        return RecordedRound.of({ name, reviewedRuns, templateCommit: conditions.shared.template.commit, port: conditions.shared.apiServer.port });
+        return RecordedRound.of({ name, reviewedRuns, templateCommit: commits[0], port: ports[0] });
+    }
+
+    /** `directory`, when it's a results directory, or the results directories in it; and it refuses anything else */
+    private resultsDirectoriesIn(directory: string): string[] {
+        if (this.filesystem.exists(join(directory, ResultsDirectory.planFile))) {
+            return [ directory ];
+        }
+        const inside = this.filesystem.exists(directory)
+            ? this.filesystem.entriesUnder(directory).filter(entry => entry === `${ dirname(entry) }/${ ResultsDirectory.planFile }` && ! dirname(entry).includes('/')).map(entry => join(directory, dirname(entry)))
+            : [];
+        if (inside.length === 0) {
+            throw new Error(`${ directory } isn't a round's results: it has no ${ ResultsDirectory.planFile }, and no directory in it has one`);
+        }
+        return inside.sort();
     }
 }
