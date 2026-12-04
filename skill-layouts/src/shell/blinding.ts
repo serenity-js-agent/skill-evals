@@ -12,17 +12,21 @@ export class Blinding {
     }
 
     private readonly directories: SkillDirectories;
-    /** A word that starts with a skill's name, such as `serenity-js-screenplay-draft`, or none without skills */
-    private readonly names: string | undefined;
+    /** The names of the skills to hide, or none */
+    private readonly skills: readonly string[];
 
     private constructor(directories: SkillDirectories, skills: readonly string[]) {
         this.directories = directories;
-        this.names = skills.length > 0 ? `\\b(?:${ skills.map(escaped).join('|') })[\\da-z-]*` : undefined;
+        this.skills = skills;
     }
 
     /** `text`, such as a diff or a reply, with `[skill file]` for each path into a skill directory, and `[skill]` for each word that starts with a skill's name */
     blind(text: string): string {
         const withoutPaths = this.directories.withPathsReplaced(text, '[skill file]');
-        return this.names === undefined ? withoutPaths : withoutPaths.replace(new RegExp(this.names, 'g'), '[skill]');
+        if (this.skills.length === 0) {
+            return withoutPaths;
+        }
+        // a word that starts with a skill's name, such as serenity-js-screenplay-draft
+        return withoutPaths.replace(new RegExp(`\\b(?:${ this.skills.map(escaped).join('|') })[\\da-z-]*`, 'g'), '[skill]');
     }
 }
