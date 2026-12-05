@@ -28,13 +28,13 @@ import { JudgeIdentity } from '../src/judging/session-store.ts';
 import { Share } from '../src/judging/share.ts';
 import { FixtureHistory, ProjectBuilder, StartingProject } from '../src/judging/starting-project.ts';
 import { Verdict, type VerdictName } from '../src/judging/verdict.ts';
-import { readScores } from '../src/records.ts';
 import { referenceFilesOf, withoutMarkers } from '../src/references.ts';
 import { loadRequests } from '../src/requests.ts';
 import { REVIEW_GUIDE } from '../src/review.ts';
 import { Example, gitDirectoryDiff } from '../src/rules.ts';
 import { loadConfig } from '../src/runs.ts';
 import { Specs } from '../src/specs.ts';
+import { conditionsOf, reviewOf, writeResults } from './recorded-results.ts';
 
 const git = (directory: string, ...args: string[]) =>
     execFileSync('git', [ '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args ], { cwd: directory, encoding: 'utf8', stdio: 'pipe' }).trim();
@@ -204,35 +204,28 @@ describe('calibrating the judge', () => {
 
     describe('the recorded rounds', () => {
 
+        let root: string;
         let round: string;
 
         beforeEach(() => {
-            round = join(mkdtempSync(join(tmpdir(), 'skill-layouts-calibration-')), 'focus', 'pilot');
-            write(join(round, 'mapping.json'), JSON.stringify([
-                { id: 'aaaaaaaa', agent: 'kiro', layout: 'b', request: '6-duplication', repeat: 1 },
-                { id: 'bbbbbbbb', agent: 'kiro', layout: 'none', request: '6-duplication', repeat: 1 },
-                { id: 'cccccccc', agent: 'copilot', layout: 'b', request: '6-duplication', repeat: 1 },
-            ]));
-            write(join(round, 'conditions.json'), JSON.stringify({ shared: { template: { commit: 'abc' }, apiServer: { port: 4171 } }, agents: {} }));
-            write(join(round, 'review', 'scores.json'), JSON.stringify({
-                aaaaaaaa: { 'structure': 'pass', 'grouping': 'n/a', 'cast': '' },
-                bbbbbbbb: { 'structure': '', 'grouping': '' },
-            }));
-            for (const id of [ 'aaaaaaaa', 'bbbbbbbb', 'cccccccc' ]) {
-                write(join(round, 'runs', id, 'diff.patch'), '');
-            }
+            root = mkdtempSync(join(tmpdir(), 'skill-layouts-calibration-'));
+            round = join(root, 'focus');
+            writeResults(round, {
+                runs: [ { id: 'aaaaaaaa', case: '6-duplication' }, { id: 'bbbbbbbb', case: '6-duplication' }, { id: 'cccccccc', agent: 'copilot', case: '6-duplication' } ],
+                reviews: { aaaaaaaa: reviewOf({ structure: 'pass', grouping: 'n/a' }) },
+                templateCommit: 'abc'.repeat(13) + 'a', port: 4171,
+            });
         });
-        afterEach(() => rmSync(dirname(dirname(round)), { recursive: true, force: true }));
+        afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-        const at = (directory: string) => new RecordedRounds({ items: ITEMS }).read(directory);
+        const at = (directory: string) => new RecordedRounds({ items: ITEMS, filesystem: nodeFilesystem() }).read(directory);
 
-        it("names a round after its directory, or the round's, for a mode's results", () => {
-            expect(RecordedRound.nameOf('/rounds/skill-layouts-focus/pilot')).toBe('skill-layouts-focus');
-            expect(RecordedRound.nameOf('/rounds/skill-layouts-focus/held-back-b')).toBe('skill-layouts-focus');
-            expect(RecordedRound.nameOf('/rounds/regression')).toBe('regression');
+        it("names a round after its directory, whether it's a results directory or a directory of them", () => {
+            expect(RecordedRound.nameOf('/rounds/skill-layouts-focus')).toBe('skill-layouts-focus');
+            expect(RecordedRound.nameOf('/rounds/skill-layouts-focus/b')).toBe('b');
         });
 
-        it('reads the runs the reviewer scored, with the verdicts they gave, in the checklist\'s order, and none they left blank', () => {
+        it("reads the runs the reviewer gave a verdict on, with their verdicts, in the checklist's order", () => {
             const reviewed = at(round).reviewedRuns;
 
             expect(reviewed.map(run => [ run.round, run.id, Object.fromEntries([ ...run.verdicts ].map(([ item, verdict ]) => [ item, verdict.name ])) ]))
@@ -241,36 +234,79 @@ describe('calibrating the judge', () => {
         });
 
         it("reads the reviewer's verdicts on reuses-existing-helpers, as on any item of the checklist", () => {
-            write(join(round, 'review', 'scores.json'), JSON.stringify({ aaaaaaaa: { 'suggested-the-rest': 'n/a', 'reuses-existing-helpers': 'fail' } }));
+            write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: reviewOf({ 'suggested-the-rest': 'n/a', 'reuses-existing-helpers': 'fail' }) }));
 
             expect(Object.fromEntries([ ...at(round).reviewedRuns[0].verdicts ].map(([ item, verdict ]) => [ item, verdict.name ])))
                 .toEqual({ 'suggested-the-rest': 'n/a', 'reuses-existing-helpers': 'fail' });
-            expect(readScores(join(round, 'review', 'scores.json'))).toEqual({ aaaaaaaa: { 'suggested-the-rest': 'n/a', 'reuses-existing-helpers': 'fail' } });
         });
 
-        it("reads each reviewed run's diff and reply into the round, which is a value that reads nothing more", () => {
+        it('has no reviewed runs without reviews.json', () => {
+            rmSync(join(round, 'reviews.json'));
+
+            expect(at(round).reviewedRuns).toEqual([]);
+        });
+
+        it("reads each reviewed run's diff and reply into the round, which is a value that reads nothing more, and an empty reply without reply.md", () => {
+            write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: reviewOf({ structure: 'pass' }), bbbbbbbb: reviewOf({ structure: 'fail' }) }));
             write(join(round, 'runs', 'aaaaaaaa', 'diff.patch'), 'the diff\n');
             write(join(round, 'runs', 'aaaaaaaa', 'reply.md'), 'the reply\n');
             const read = at(round);
             rmSync(join(round, 'runs'), { recursive: true });
 
             expect(read.reviewedRuns[0]).toMatchObject({ diff: 'the diff\n', reply: 'the reply\n' });
+            expect(read.reviewedRuns[1]).toMatchObject({ diff: '', reply: '' });
         });
 
         it("reads the template's commit and the local API server's port the round recorded", () => {
-            expect(at(round)).toMatchObject({ name: 'focus', templateCommit: 'abc', port: 4171 });
+            expect(at(round)).toMatchObject({ name: 'focus', templateCommit: 'abc'.repeat(13) + 'a', port: 4171 });
         });
 
-        it("refuses a round whose conditions.json doesn't record the local API server's port", () => {
-            write(join(round, 'conditions.json'), JSON.stringify({ shared: { template: { commit: 'abc' } }, agents: {} }));
+        it("reads a round of results directories, one per condition, with the reviewed runs in the round's order across them", () => {
+            const two = join(root, 'copilot-check');
+            writeResults(join(two, 'b'), { runs: [ { id: 'bbbb0001', case: '9-new-interface', order: 3 }, { id: 'bbbb0002', case: '9-new-interface', order: 1 } ], reviews: { bbbb0001: reviewOf({ structure: 'pass' }), bbbb0002: reviewOf({ structure: 'pass' }) } });
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 2 } ], reviews: { cccc0001: reviewOf({ structure: 'fail' }) } });
 
-            expect(() => at(round)).toThrow("focus's conditions.json doesn't record the local API server's port, which the URLs the runs were given name");
+            expect(at(two)).toMatchObject({ name: 'copilot-check', port: 4170 });
+            expect(at(two).reviewedRuns.map(run => [ run.round, run.id ])).toEqual([ [ 'copilot-check', 'bbbb0002' ], [ 'copilot-check', 'cccc0001' ], [ 'copilot-check', 'bbbb0001' ] ]);
         });
 
-        it("refuses a verdict that isn't one, naming the item, the run and the round", () => {
-            write(join(round, 'review', 'scores.json'), JSON.stringify({ aaaaaaaa: { structure: 'Pass' } }));
+        it('refuses a round whose runs repeat an ID, or a place in its order, naming the results directories they are in', () => {
+            const two = join(root, 'two');
+            writeResults(join(two, 'b'), { runs: [ { id: 'aaaa0001', case: '9-new-interface', order: 1 } ] });
+            writeResults(join(two, 'c'), { runs: [ { id: 'aaaa0001', case: '9-new-interface', order: 2 } ] });
 
-            expect(() => at(round)).toThrow('the review of structure of run aaaaaaaa, in focus says "Pass"');
+            expect(() => at(two)).toThrow(`two has two runs aaaa0001, in ${ join(two, 'b') } and ${ join(two, 'c') }: a round's runs each have an ID of their own`);
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 1 } ] });
+            expect(() => at(two)).toThrow(`two has two runs in place 1 of its order, aaaa0001 and cccc0001, in ${ join(two, 'b') } and ${ join(two, 'c') }`);
+        });
+
+        it("refuses a run ID, or a reviewed run's or rule's name, that would lead out of the results directory", () => {
+            write(join(round, 'plan.json'), JSON.stringify([ { id: '../x', agent: 'kiro', case: '6-duplication', repeat: 1, order: 1 } ]));
+
+            expect(() => at(round)).toThrow(`${ join(round, 'plan.json') }: [0].id is "../x", not a name, without a slash, and not . or ..`);
+            writeResults(round, { runs: [ { id: 'aaaaaaaa', case: '6-duplication' } ], reviews: { '..': reviewOf({ structure: 'pass' }) } });
+            expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') }: has the key "..", which isn't a name, without a slash, and not . or ..`);
+        });
+
+        it("refuses a directory that isn't a round, naming it, as the original results of a mode are, with their mapping.json", () => {
+            const original = join(root, 'regression', 'pilot');
+            write(join(original, 'mapping.json'), '[]');
+
+            expect(() => at(original)).toThrow(`${ original } isn't a round's results: it has no plan.json, and no directory in it has one. It has a mapping.json, as the layouts evaluation recorded its rounds: convert them first, with scripts/convert-rounds.ts`);
+            expect(() => at(dirname(original))).toThrow(`${ dirname(original) } isn't a round's results: it has no plan.json, and no directory in it has one. It has a mapping.json`);
+            expect(() => at(join(root, 'nothing'))).toThrow(new RegExp(`^${ join(root, 'nothing') } isn't a round's results: it has no plan.json, and no directory in it has one$`));
+        });
+
+        it("refuses a verdict that isn't one, naming the field and the file", () => {
+            write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: { structure: { verdict: 'Pass', heldOut: true } } }));
+
+            expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') }: aaaaaaaa.structure.verdict is "Pass", not one of pass, fail, n/a`);
+        });
+
+        it("refuses the reviewer's verdicts on a run the plan doesn't have, which would be lost", () => {
+            write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: reviewOf({ structure: 'pass' }), dddddddd: reviewOf({ structure: 'fail' }) }));
+
+            expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') } has the reviewer's verdicts on dddddddd, which ${ join(round, 'plan.json') } doesn't plan`);
         });
 
         it('refuses a reviewed run without its diff', () => {
@@ -279,10 +315,16 @@ describe('calibrating the judge', () => {
             expect(() => at(round)).toThrow('run aaaaaaaa, in focus, was reviewed, but has no diff.patch');
         });
 
-        it("refuses a round whose conditions.json doesn't record the template's commit", () => {
-            write(join(round, 'conditions.json'), JSON.stringify({ shared: {}, agents: {} }));
+        it("refuses a results directory without conditions.json, and a round whose results directories don't record one template commit and one port", () => {
+            const two = join(root, 'two');
+            writeResults(join(two, 'b'), { runs: [ { id: 'bbbb0001', case: '9-new-interface' } ], templateCommit: '1'.repeat(40) });
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 2 } ], templateCommit: '2'.repeat(40), port: 4171 });
 
-            expect(() => at(round)).toThrow("focus's conditions.json doesn't record the template's commit, which the runs started from");
+            expect(() => at(two)).toThrow(`two's runs started from 2 template commits, ${ '1'.repeat(40) }, ${ '2'.repeat(40) }, as their conditions.json record them, and a round is rebuilt from one`);
+            writeResults(join(two, 'c'), { runs: [ { id: 'cccc0001', case: '9-new-interface', order: 2 } ], templateCommit: '1'.repeat(40), port: 4171 });
+            expect(() => at(two)).toThrow("two's runs had the local API server on 2 ports, 4170, 4171, as their conditions.json record them, and the URLs the runs were given name one");
+            rmSync(join(round, 'conditions.json'));
+            expect(() => at(round)).toThrow(`focus's ${ round } has no conditions.json, which records the template's commit and the local API server's port the runs had`);
         });
     });
 
@@ -370,13 +412,11 @@ describe('calibrating the judge', () => {
         });
 
         it("gives the judge the request with the round's URLs, the rules it exercises first, and the reference without its expected value's marker", () => {
-            const directory = join(root, 'round', 'pilot');
-            write(join(directory, 'mapping.json'), JSON.stringify([ { id: 'aaaaaaaa', agent: 'kiro', layout: 'b', request: '4-new-http-api', repeat: 1 } ]));
-            write(join(directory, 'conditions.json'), JSON.stringify({ shared: { template: { commit }, apiServer: { port: 4170 } }, agents: {} }));
-            write(join(directory, 'review', 'scores.json'), JSON.stringify({ aaaaaaaa: { structure: 'pass' } }));
+            const directory = join(root, 'round');
+            writeResults(directory, { runs: [ { id: 'aaaaaaaa', case: '4-new-http-api' } ], reviews: { aaaaaaaa: reviewOf({ structure: 'pass' }) }, templateCommit: commit });
             write(join(directory, 'runs', 'aaaaaaaa', 'diff.patch'), diff);
             write(join(directory, 'runs', 'aaaaaaaa', 'reply.md'), 'I added the scenario.\n');
-            const [ reviewed ] = new RecordedRounds({ items: ITEMS }).read(directory).reviewedRuns;
+            const [ reviewed ] = new RecordedRounds({ items: ITEMS, filesystem: nodeFilesystem() }).read(directory).reviewedRuns;
             const { rules } = ReviewGuide.parse(GUIDE, CHECKLIST);
             const exercised = CHECKLIST.filter(item => item.requests.includes('4-new-http-api')).map(item => item.id);
 
@@ -776,13 +816,12 @@ describe('calibrating the judge', () => {
             git(template, 'add', '--all');
             git(template, 'commit', '--quiet', '--message', 'the template');
 
-            round = join(root, 'regression', 'pilot');
-            write(join(round, 'mapping.json'), JSON.stringify([
-                { id: 'aaaaaaaa', agent: 'kiro', layout: 'b', request: '8-control', repeat: 1 },
-                { id: 'bbbbbbbb', agent: 'kiro', layout: 'none', request: '8-control', repeat: 1 },
-            ]));
-            write(join(round, 'conditions.json'), JSON.stringify({ shared: { template: { commit: git(template, 'rev-parse', 'HEAD') }, apiServer: { port: 4170 } }, agents: {} }));
-            write(join(round, 'review', 'scores.json'), JSON.stringify({ aaaaaaaa: { 'structure': 'pass', 'timeout': 'n/a' }, bbbbbbbb: { 'structure': 'fail' } }));
+            round = join(root, 'regression');
+            writeResults(round, {
+                runs: [ { id: 'aaaaaaaa', case: '8-control' }, { id: 'bbbbbbbb', case: '8-control' } ],
+                reviews: { aaaaaaaa: reviewOf({ 'structure': 'pass', 'timeout': 'n/a' }), bbbbbbbb: reviewOf({ 'structure': 'fail' }) },
+                templateCommit: git(template, 'rev-parse', 'HEAD'),
+            });
             write(join(round, 'runs', 'aaaaaaaa', 'diff.patch'), 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Node.js 18 or later\n+Node.js 22 or later\n');
             write(join(round, 'runs', 'bbbbbbbb', 'diff.patch'), 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Node.js 16 or later\n+Node.js 22 or later\n');
         });
@@ -931,10 +970,19 @@ describe('calibrating the judge', () => {
             const judge = fakeJudge();
 
             // in any case, since a filesystem that ignores case keeps Examples/ in the same directory
-            for (const named of [ join(root, 'examples'), join(root, 'examples', 'pilot'), join(root, 'Examples') ]) {
+            for (const named of [ join(root, 'examples'), join(root, 'Examples') ]) {
                 await expect(calibration(judge.spawn).run([ round, named ]))
                     .rejects.toThrow(`a round is named examples, which the sessions of the rules' examples are kept under: give ${ named } a directory of another name`);
             }
+            expect(judge.prompts).toHaveLength(0);
+        });
+
+        it("reads every round before it judges anything, so a round it can't read stops it before it spends anything", async () => {
+            const judge = fakeJudge();
+            const unreadable = join(root, 'unreadable');
+            write(join(unreadable, 'mapping.json'), '[]');
+
+            await expect(calibration(judge.spawn).run([ round, unreadable ])).rejects.toThrow(`${ unreadable } isn't a round's results`);
             expect(judge.prompts).toHaveLength(0);
         });
 
@@ -1084,7 +1132,7 @@ describe('calibrating the judge', () => {
                 write(join(template, 'LICENSE'), 'Apache-2.0\n');
                 git(template, 'add', '--all');
                 git(template, 'commit', '--quiet', '--message', 'a licence');
-                write(join(round, 'conditions.json'), JSON.stringify({ shared: { template: { commit: git(template, 'rev-parse', 'HEAD') }, apiServer: { port: 4170 } }, agents: {} }));
+                write(join(round, 'conditions.json'), JSON.stringify(conditionsOf({ templateCommit: git(template, 'rev-parse', 'HEAD'), port: 4170 })));
                 await dry().inputs([ round ]);
 
                 const after = inputsOf().sessions[0];
@@ -1094,9 +1142,9 @@ describe('calibrating the judge', () => {
 
             it("holds out a reviewer's verdict on a rule unless the guide cites its run under that rule", async () => {
                 // review-guide.md cites 3cf1d4ac under structure, and under no section that names timeout
-                const mapping = JSON.parse(readFileSync(join(round, 'mapping.json'), 'utf8'));
-                write(join(round, 'mapping.json'), JSON.stringify([ ...mapping, { id: '3cf1d4ac', agent: 'kiro', layout: 'b', request: '8-control', repeat: 1 } ]));
-                write(join(round, 'review', 'scores.json'), JSON.stringify({ '3cf1d4ac': { structure: 'pass', timeout: 'pass' } }));
+                const plan = JSON.parse(readFileSync(join(round, 'plan.json'), 'utf8'));
+                write(join(round, 'plan.json'), JSON.stringify([ ...plan, { id: '3cf1d4ac', agent: 'kiro', case: '8-control', repeat: 1, order: 3 } ]));
+                write(join(round, 'reviews.json'), JSON.stringify({ '3cf1d4ac': reviewOf({ structure: 'pass', timeout: 'pass' }) }));
                 write(join(round, 'runs', '3cf1d4ac', 'diff.patch'), readFileSync(join(round, 'runs', 'aaaaaaaa', 'diff.patch'), 'utf8'));
 
                 await dry().inputs([ round ]);

@@ -3,6 +3,7 @@
 // projects/<project>/ is a starting project, with its project.json, and the fixture/ copied over its template; and
 // rules/<rule>/ is a rule, as rules.ts reads it. Specs.read loads one, and validate says everything that's wrong with
 // it, each problem with its file, without a template, a checkout or the network.
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
@@ -258,7 +259,9 @@ function linkProblems(directory: string): string[] {
  * Every .git under `cases/`, `projects/` and `rules/`, a directory or a file, in any case, hidden or not, each as a
  * problem naming its path. git takes one for a repository's, and the harness runs git in those trees, outside the
  * checks' sandbox, so a repository's configuration there could name a command for it to run. One beside them is the
- * specs directory's own clone, which the harness never runs git in.
+ * specs directory's own clone, which the harness doesn't run git in, but for the one-off conversion of the recorded
+ * rounds, which reads its commit and status with GIT_SETTINGS, without the user's or the system's configuration. The
+ * clone's own configuration still applies, so the conversion is for a clone of the person's own.
  */
 function gitEntryProblems(directory: string): string[] {
     const problems: string[] = [];
@@ -340,6 +343,22 @@ export class Specs {
         this.rules = rules;
         this.problems = problems;
         this.diff = diff;
+    }
+
+    /**
+     * The hash of each case's request, by `hashOf`'s hashes of what makes it: its prompt, its reference solution and
+     * its starting project. Two results whose cases have the same request hash were made from the same request.
+     */
+    requestHashes(hashOf: (path: string) => string): Record<string, string> {
+        return Object.fromEntries([ ...this.cases.values() ].map(each => {
+            const directory = join(this.directory, 'cases', each.name);
+            const parts = [
+                `prompt.md ${ hashOf(join(directory, 'prompt.md')) }`,
+                `expected ${ hashOf(each.expected) }`,
+                `project ${ hashOf(join(this.directory, 'projects', each.definition.project)) }`,
+            ];
+            return [ each.name, `sha256:${ createHash('sha256').update(`${ parts.join('\n') }\n`).digest('hex') }` ];
+        }));
     }
 
     /**

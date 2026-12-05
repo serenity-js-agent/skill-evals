@@ -16,7 +16,7 @@ export function harnessSkillDirectories(): SkillDirectories {
  * packets hid, and what the judge's inputs about the recorded rounds hide. The layouts' skills are gone, so the list
  * is kept as it was, until the recorded rounds' conditions record it
  */
-const LAYOUTS_SKILLS: readonly string[] = [
+export const LAYOUTS_SKILLS: readonly string[] = [
     'serenity-js-writing-interactions-and-abilities',
     'serenity-js-writing-questions',
     'serenity-js-writing-tasks',

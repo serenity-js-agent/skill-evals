@@ -1,16 +1,19 @@
 import { describe, expect, it } from 'vitest';
 
-import type { Layout } from '../src/layouts.ts';
-import type { Agent } from '../src/review.ts';
-import { renderSummary, type RunResult, summarise } from '../src/summary.ts';
+import type { Reviews, RunRecord } from '../src/results/schemas.ts';
+import { Summary } from '../src/results/summary.ts';
+
+type Agent = RunRecord['agent'];
 
 interface Profile {
     /** correct runs, out of `of` */
     correct: number;
-    /** conventions items passed, out of 10 per run */
+    /** the patterns' rules passed, out of 10 per run */
     conventions?: number;
-    /** runs that loaded the right skills */
+    /** runs that loaded the right skills; none of them with `skills: false` */
     loaded?: number;
+    /** whether the packages shipped skills */
+    skills?: boolean;
     /** runs after the correct ones whose npm test failed to reach the scenarios' APIs */
     networkFailures?: number;
     /** runs after those whose agent errored or made no tool calls */
@@ -24,120 +27,145 @@ interface Profile {
     of?: number;
 }
 
-/** `of` runs of a layout with an agent: the first `correct` are correct, each passes `conventions` of 10 items. */
-function runs(layout: Layout, agent: Agent, { correct, conventions = 5, loaded, networkFailures = 0, agentFailures = 0, timeouts = 0, modelUnreported = 0, models, of = 24 }: Profile): RunResult[] {
-    return Array.from({ length: of }, (_, index) => ({
-        id: `${ layout }-${ agent }-${ index }`,
-        agent,
-        layout,
-        request: `request-${ index % 8 }`,
-        repeat: Math.floor(index / 8) + 1,
-        outcome: index < correct ? 'correct' : (index < correct + networkFailures ? 'network-failure' : (index < correct + networkFailures + agentFailures ? 'agent-failure' : 'incorrect')),
-        loadingRight: layout === 'none' ? undefined : index < (loaded ?? of),
-        timedOut: index < timeouts,
-        conventions: { passed: conventions, applicable: 10 },
-        tokens: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100 },
-        durationMs: 60_000,
-        // as the agents report them: Kiro credits, without tokens; Copilot tokens, without credits; neither a cost
-        costUsd: undefined,
-        tokensReported: agent === 'copilot',
-        credits: agent === 'kiro' ? 0.75 : undefined,
-        modelUnreported: index < modelUnreported,
-        models: index < modelUnreported ? [] : [ models?.[index % models.length] ?? 'claude-sonnet-5.5' ],
-    }));
+const tokens = { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100 };
+
+/** `of` runs of an agent, in one condition: the first `correct` are correct, each passes `conventions` of 10 rules. */
+function runs(agent: Agent, { correct, conventions = 5, loaded, skills = true, networkFailures = 0, agentFailures = 0, timeouts = 0, modelUnreported = 0, models, of = 24 }: Profile): RunRecord[] {
+    return Array.from({ length: of }, (_, index) => {
+        const run = { id: `${ agent }-${ index }`, agent, case: `case-${ index % 8 }`, repeat: Math.floor(index / 8) + 1 };
+        const outcome = index < correct ? 'correct' : (index < correct + networkFailures ? 'network-failure' : (index < correct + networkFailures + agentFailures ? 'agent-failure' : 'incorrect'));
+        const record: RunRecord = {
+            ...run,
+            outcome,
+            agentFailure: outcome === 'agent-failure' ? 'no tool call completed' : null,
+            agentExitCode: 0, timedOut: index < timeouts, durationMs: 60_000,
+            tsc: { exitCode: 0 }, test: { exitCode: outcome === 'correct' ? 0 : 1 }, testAttempts: 1, unreachable: [],
+            trace: {
+                agentVersion: '1.0.0', models: index < modelUnreported ? [] : [ models?.[index % models.length] ?? 'claude-sonnet-5.5' ],
+                modelAnswered: true, modelUnreported: index < modelUnreported, autoMode: null, completedToolCalls: 3, shellCommands: [], skillReads: [],
+            },
+            // as the agents report them: Kiro credits, without tokens; Copilot tokens, without credits; neither a cost
+            usage: { credits: agent === 'kiro' ? 0.75 : null, premiumRequests: agent === 'copilot' ? 1 : null, nanoAiu: null, costUsd: null, tokens: agent === 'copilot' ? tokens : null },
+            loading: skills
+                ? { verdict: index < (loaded ?? of) ? 'pass' : 'fail', why: '', needed: [], read: [], missing: [] }
+                : { verdict: 'n/a', why: 'the packages shipped no skills', needed: [], read: [], missing: [] },
+            verdicts: Array.from({ length: 10 }, (__, rule) => ({ rule: `rule-${ rule }`, by: 'patterns' as const, verdict: rule < conventions ? 'pass' as const : 'fail' as const, evidence: [] })),
+            environment: { agent: [], checksSandboxed: true, serverRequests: { agent: 0, checks: 0 } },
+            rescored: null,
+        };
+        return record;
+    });
 }
 
-describe('summarise', () => {
+const statsOf = (summary: Summary, agent: Agent) => summary.byAgent.get(agent)!;
 
-    const summary = summarise([
-        ...runs('b', 'kiro', { correct: 18, conventions: 6, loaded: 12 }),
-        ...runs('none', 'kiro', { correct: 12 }),
-    ]);
+describe('Summary', () => {
+
+    const kiro = Summary.of(runs('kiro', { correct: 18, conventions: 6, loaded: 12 }), {});
 
     it('reports the counts behind every share', () => {
-        expect(summary.b?.kiro?.correct).toEqual({ count: 18, of: 24 });
-        expect(summary.b?.kiro?.conventions).toEqual({ count: 144, of: 240 });
-        expect(summary.b?.kiro?.loading).toEqual({ count: 12, of: 24 });
+        expect(statsOf(kiro, 'kiro').correct).toEqual({ count: 18, of: 24 });
+        expect(statsOf(kiro, 'kiro').conventions).toEqual({ count: 144, of: 240 });
+        expect(statsOf(kiro, 'kiro').loading).toEqual({ count: 12, of: 24 });
     });
 
     it("leaves runs whose npm test couldn't reach the scenarios' APIs out of the correctness rate, and counts them", () => {
-        const withFailures = summarise(runs('b', 'kiro', { correct: 18, networkFailures: 4 }));
+        const withFailures = statsOf(Summary.of(runs('kiro', { correct: 18, networkFailures: 4 }), {}), 'kiro');
 
-        expect(withFailures.b?.kiro?.correct).toEqual({ count: 18, of: 20 });
-        expect(withFailures.b?.kiro?.networkFailures).toBe(4);
-        expect(withFailures.b?.kiro?.conventions.of).toBe(240);
+        expect(withFailures.correct).toEqual({ count: 18, of: 20 });
+        expect(withFailures.networkFailures).toBe(4);
+        expect(withFailures.conventions.of).toBe(240);
     });
 
     it('leaves runs whose agent errored or made no tool calls out of the correctness rate too, and counts them apart from the network failures', () => {
-        const withFailures = summarise(runs('b', 'copilot', { correct: 12, networkFailures: 2, agentFailures: 4 }));
+        const summary = Summary.of(runs('copilot', { correct: 12, networkFailures: 2, agentFailures: 4 }), {});
 
-        expect(withFailures.b?.copilot).toMatchObject({ correct: { count: 12, of: 18 }, networkFailures: 2, agentFailures: 4 });
-        // the network failures' code still counts, as before; an agent failure's doesn't, since the agent didn't do the work
-        expect(withFailures.b?.copilot?.conventions.of).toBe(200);
-        expect(withFailures.b?.copilot?.loading).toEqual({ count: 20, of: 20 });
-        expect(withFailures.b?.copilot?.byModel['claude-sonnet-5.5']?.correct).toEqual({ count: 12, of: 18 });
-        expect(renderSummary(withFailures)).toContain('| Agent failures |');
-        expect(renderSummary(withFailures)).toMatch(/^\| b \| copilot \| 24 \| 12\/18 \(67%\) \| 2 \| 4 \|/m);
+        expect(statsOf(summary, 'copilot')).toMatchObject({ correct: { count: 12, of: 18 }, networkFailures: 2, agentFailures: 4 });
+        // the network failures' code still counts; an agent failure's doesn't, since the agent didn't do the work
+        expect(statsOf(summary, 'copilot').conventions.of).toBe(200);
+        expect(statsOf(summary, 'copilot').loading).toEqual({ count: 20, of: 20 });
+        expect(statsOf(summary, 'copilot').byModel['claude-sonnet-5.5']?.correct).toEqual({ count: 12, of: 18 });
+        expect(summary.toMarkdown()).toMatch(/^\| copilot \| 24 \| 12\/18 \(67%\) \| 2 \| 4 \|/m);
+    });
+
+    it('counts the failed runs in the mean time', () => {
+        const all = runs('kiro', { correct: 2, networkFailures: 1, agentFailures: 1, of: 4 }).map((record, index) => ({ ...record, durationMs: (index + 1) * 1000 }));
+
+        expect(statsOf(Summary.of(all, {}), 'kiro').meanDurationMs).toBe(2500);
     });
 
     it('breaks the results down by the mix of models each run used, when it used more than one', () => {
-        const mixed = summarise(runs('b', 'copilot', { correct: 12, models: [ 'claude-sonnet-5.5', 'claude-sonnet-5.5 + gpt-6' ] }).map((run, index) => index % 2 === 1 ? { ...run, models: [ 'claude-sonnet-5.5', 'gpt-6' ] } : run));
+        const mixed = runs('copilot', { correct: 12 }).map((record, index) => (index % 2 === 1 ? { ...record, trace: { ...record.trace, models: [ 'gpt-6', 'claude-sonnet-5.5' ] } } : record));
 
-        expect(Object.keys(mixed.b!.copilot!.byModel)).toEqual([ 'claude-sonnet-5.5', 'claude-sonnet-5.5 + gpt-6' ]);
-    });
-
-    it("counts the runs the agent didn't finish before the timeout", () => {
-        expect(summarise(runs('b', 'kiro', { correct: 18, timeouts: 3 })).b?.kiro?.timeouts).toBe(3);
-    });
-
-    it("counts the runs whose stream didn't say which model they used", () => {
-        expect(summarise(runs('b', 'kiro', { correct: 18, modelUnreported: 2 })).b?.kiro?.modelUnreported).toBe(2);
-    });
-
-    it("shows n/a for what an agent doesn't report: Kiro's tokens, Copilot's credits, and either's cost", () => {
-        const both = summarise([ ...runs('b', 'kiro', { correct: 18 }), ...runs('b', 'copilot', { correct: 18 }) ]);
-        const rendered = renderSummary(both);
-
-        expect(rendered).toContain('| Mean tokens | Mean time | Credits | Cost |');
-        expect(rendered).toMatch(/^\| b \| kiro \|.*\| n\/a \| 60 s \| 18\.00 \| n\/a \|$/m);
-        expect(rendered).toMatch(/^\| b \| copilot \|.*\| 1100 \| 60 s \| n\/a \| n\/a \|$/m);
+        expect(Object.keys(statsOf(Summary.of(mixed, {}), 'copilot').byModel)).toEqual([ 'claude-sonnet-5.5', 'claude-sonnet-5.5 + gpt-6' ]);
     });
 
     it('breaks the results down by the model each run reports, as with a pin of "auto"', () => {
-        const auto = summarise(runs('b', 'copilot', { correct: 12, models: [ 'claude-sonnet-5.5', 'gpt-6' ], modelUnreported: 2 }));
+        const auto = Summary.of(runs('copilot', { correct: 12, models: [ 'claude-sonnet-5.5', 'gpt-6' ], modelUnreported: 2 }), {});
 
-        expect(auto.b?.copilot?.byModel).toEqual({
+        expect(statsOf(auto, 'copilot').byModel).toEqual({
             '': { runs: 2, correct: { count: 2, of: 2 } },
             'claude-sonnet-5.5': { runs: 11, correct: { count: 5, of: 11 } },
             'gpt-6': { runs: 11, correct: { count: 5, of: 11 } },
         });
-        expect(renderSummary(auto)).toContain('| b | copilot | gpt-6 | 11 | 5/11 (45%) |');
-        expect(renderSummary(auto)).toContain('| b | copilot | (not reported) | 2 | 2/2 (100%) |');
+        expect(auto.toMarkdown()).toContain('| copilot | gpt-6 | 11 | 5/11 (45%) |');
+        expect(auto.toMarkdown()).toContain('| copilot | (not reported) | 2 | 2/2 (100%) |');
+    });
+
+    it("counts the runs the agent didn't finish before the timeout, and those whose stream didn't say which model they used", () => {
+        expect(statsOf(Summary.of(runs('kiro', { correct: 18, timeouts: 3 }), {}), 'kiro').timeouts).toBe(3);
+        expect(statsOf(Summary.of(runs('kiro', { correct: 18, modelUnreported: 2 }), {}), 'kiro').modelUnreported).toBe(2);
     });
 
     it('reports conventions for the correct runs on their own', () => {
-        expect(summary.b?.kiro?.conventionsOfCorrect).toEqual({ count: 108, of: 180 });
+        expect(statsOf(kiro, 'kiro').conventionsOfCorrect).toEqual({ count: 108, of: 180 });
     });
 
-    it("doesn't report loading for the layout without skills", () => {
-        expect(summary.none?.kiro?.loading).toBeUndefined();
+    it("doesn't report loading where the packages shipped no skills", () => {
+        expect(statsOf(Summary.of(runs('kiro', { correct: 12, skills: false }), {}), 'kiro').loading).toBeUndefined();
     });
 
-    it('reports the cost: the credits Kiro used, and no tokens or dollars, which it reports none of', () => {
-        expect(summary.b?.kiro?.totalCredits).toBe(18);
-        expect(summary.b?.kiro?.meanTokens).toBeUndefined();
-        expect(summary.b?.kiro?.meanDurationMs).toBe(60_000);
-        expect(summary.b?.kiro?.totalCostUsd).toBeUndefined();
+    it("reports the credits Kiro used, and no tokens or dollars, which it reports none of; and Copilot's tokens, and no credits", () => {
+        expect(statsOf(kiro, 'kiro')).toMatchObject({ totalCredits: 18, meanDurationMs: 60_000 });
+        expect(statsOf(kiro, 'kiro').meanTokens).toBeUndefined();
+        expect(statsOf(kiro, 'kiro').totalCostUsd).toBeUndefined();
+        expect(statsOf(Summary.of(runs('copilot', { correct: 18 }), {}), 'copilot')).toMatchObject({ meanTokens: 1100, totalCredits: undefined });
     });
 
-    it("reports the tokens of Copilot's runs, and no credits", () => {
-        const copilot = summarise(runs('b', 'copilot', { correct: 18 }));
+    it('takes the mean tokens over the runs that report them only', () => {
+        const some = runs('copilot', { correct: 4, of: 4 }).map((record, index) => ({ ...record, usage: { ...record.usage, tokens: index < 2 ? { ...tokens, output: 1000 * index } : null } }));
 
-        expect(copilot.b?.copilot?.meanTokens).toBe(1100);
-        expect(copilot.b?.copilot?.totalCredits).toBeUndefined();
+        expect(statsOf(Summary.of(some, {}), 'copilot').meanTokens).toBe(1500);
     });
 
-    it('renders the shares with their counts', () => {
-        expect(renderSummary(summary)).toContain('| b | kiro | 24 | 18/24 (75%) | 0 | 0 | 0 | 0 | 144/240 (60%) | 108/180 (60%) | 12/24 (50%) |');
+    it('reports no credits, and no cost, when any run of an agent lacks them', () => {
+        const all = runs('kiro', { correct: 4, of: 4 }).map((record, index) => ({ ...record, usage: { ...record.usage, credits: index === 0 ? null : 1, costUsd: index === 0 ? null : 0.5 } }));
+
+        expect(statsOf(Summary.of(all, {}), 'kiro')).toMatchObject({ totalCredits: undefined, totalCostUsd: undefined });
+    });
+
+    it("shows n/a for what an agent doesn't report, a cost in dollars to two decimals, and a share of nothing as 0/0 (0%)", () => {
+        const costed = runs('kiro', { correct: 0, agentFailures: 2, of: 2 }).map(record => ({ ...record, usage: { ...record.usage, costUsd: 0.125 } }));
+
+        expect(Summary.of(costed, {}).toMarkdown()).toMatch(/^\| kiro \| 2 \| 0\/0 \(0%\) \|.*\| n\/a \| 60 s \| 1\.50 \| \$0\.25 \|$/m);
+        expect(Summary.of(runs('copilot', { correct: 18 }), {}).toMarkdown()).toMatch(/^\| copilot \|.*\| 1100 \| 60 s \| n\/a \| n\/a \|$/m);
+    });
+
+    it("takes the reviewer's verdict over the patterns' for every rule they scored, and counts where they disagree", () => {
+        const two = runs('kiro', { correct: 2, conventions: 5, of: 2 });
+        // the patterns passed rules 0 to 4 and failed 5 to 9; the reviewer fails rule 0, agrees on rule 9, and scores a rule of their own
+        const reviews: Reviews = { 'kiro-0': { 'rule-0': { verdict: 'fail', heldOut: true }, 'rule-9': { verdict: 'fail', heldOut: true }, 'structure': { verdict: 'pass', heldOut: false } } };
+        const summary = Summary.of(two, reviews);
+
+        expect(statsOf(summary, 'kiro').conventions).toEqual({ count: 4 + 1 + 5, of: 11 + 10 });
+        expect(summary).toMatchObject({ runs: 2, reviewed: 1, review: { scored: 2, disagreed: 1 } });
+        expect(summary.toMarkdown()).toContain('They disagreed with the patterns on 1 of the 2 verdicts they gave on the patterns\' rules.');
+    });
+
+    it('lists the agents in the order the harness knows them, each with its own statistics, as JSON too', () => {
+        const both = Summary.of([ ...runs('copilot', { correct: 1, of: 1 }), ...runs('kiro', { correct: 1, of: 1 }) ], {});
+
+        expect([ ...both.byAgent.keys() ]).toEqual([ 'kiro', 'copilot' ]);
+        expect(JSON.parse(JSON.stringify(both))).toMatchObject({ runs: 2, reviewed: 0, review: { scored: 0, disagreed: 0 }, byAgent: { kiro: { runs: 1 }, copilot: { runs: 1 } } });
     });
 });
