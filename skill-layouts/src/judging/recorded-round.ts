@@ -110,7 +110,8 @@ export class RecordedRounds {
 
     /**
      * The round in `directory`, with the runs the reviewer gave a verdict on at least one item of, in the round's
-     * order. It refuses a directory that isn't a round, a reviewed run without its diff, and a round whose results
+     * order. It refuses a directory that isn't a round, the reviewer's verdicts on a run the plan doesn't have, a
+     * reviewed run without its diff, two runs of one ID or in one place of the order, and a round whose results
      * directories don't record one template commit and one local API server's port, naming the round.
      */
     read(directory: string, name: string = RecordedRound.nameOf(directory)): RecordedRound {
@@ -180,7 +181,7 @@ export class RecordedRounds {
             ? this.filesystem.entriesUnder(directory).filter(entry => entry === `${ dirname(entry) }/${ ResultsDirectory.planFile }` && ! dirname(entry).includes('/')).map(entry => join(directory, dirname(entry)))
             : [];
         if (inside.length === 0) {
-            const original = this.filesystem.exists(join(directory, 'mapping.json'))
+            const original = [ join(directory, 'mapping.json'), join(directory, 'pilot', 'mapping.json') ].some(path => this.filesystem.exists(path))
                 ? '. It has a mapping.json, as the layouts evaluation recorded its rounds: convert them first, with scripts/convert-rounds.ts'
                 : '';
             throw new Error(`${ directory } isn't a round's results: it has no ${ ResultsDirectory.planFile }, and no directory in it has one${ original }`);

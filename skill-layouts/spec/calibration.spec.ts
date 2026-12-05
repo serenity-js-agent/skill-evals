@@ -293,7 +293,8 @@ describe('calibrating the judge', () => {
             write(join(original, 'mapping.json'), '[]');
 
             expect(() => at(original)).toThrow(`${ original } isn't a round's results: it has no plan.json, and no directory in it has one. It has a mapping.json, as the layouts evaluation recorded its rounds: convert them first, with scripts/convert-rounds.ts`);
-            expect(() => at(join(root, 'nothing'))).toThrow(`${ join(root, 'nothing') } isn't a round's results`);
+            expect(() => at(dirname(original))).toThrow(`${ dirname(original) } isn't a round's results: it has no plan.json, and no directory in it has one. It has a mapping.json`);
+            expect(() => at(join(root, 'nothing'))).toThrow(new RegExp(`^${ join(root, 'nothing') } isn't a round's results: it has no plan.json, and no directory in it has one$`));
         });
 
         it("refuses a verdict that isn't one, naming the field and the file", () => {

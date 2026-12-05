@@ -581,9 +581,9 @@ refuses a run whose stream, parsed again, doesn't give the skill reads its `resu
 
 On the three rounds the reviewer scored, `--calibrate --dry-run` gives the judge the same briefs, with the same
 fingerprints and held-out verdicts, from the converted rounds as from the originals. The converted summaries have the
-same statistics as `--summarise` gave the originals before it was deleted, but for the conventions of focus's four layouts and regression's
-two: they count the reviewer's verdicts on `reuses-existing-helpers`, 28 fails, which the old summary left out,
-since the runs' checks predate the item.
+same statistics as `--summarise` gave the originals before it was deleted, but for the conventions of focus's four
+layouts and regression's two: they count the reviewer's verdicts on `reuses-existing-helpers`, 28 fails, which the old
+summary left out, since the runs' checks predate the item.
 
 ## Options
 
