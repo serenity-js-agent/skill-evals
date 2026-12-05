@@ -260,7 +260,8 @@ function linkProblems(directory: string): string[] {
  * problem naming its path. git takes one for a repository's, and the harness runs git in those trees, outside the
  * checks' sandbox, so a repository's configuration there could name a command for it to run. One beside them is the
  * specs directory's own clone, which the harness doesn't run git in, but for the one-off conversion of the recorded
- * rounds, which reads its commit with GIT_SETTINGS, and none of its configuration.
+ * rounds, which reads its commit and status with GIT_SETTINGS, without the user's or the system's configuration. The
+ * clone's own configuration still applies, so the conversion is for a clone of the person's own.
  */
 function gitEntryProblems(directory: string): string[] {
     const problems: string[] = [];

@@ -557,25 +557,31 @@ The rounds the layouts evaluation recorded are converted into the results format
 `scripts/convert-rounds.ts`, from a specs directory whose cases are the requests the rounds were run with:
 
 ```bash
-node scripts/convert-rounds.ts --specs ~/Projects/my-specs --out ~/rounds ~/skill-layouts-focus ~/skill-layouts-regression
+node scripts/convert-rounds.ts --specs ~/Projects/my-specs --out ~/rounds ~/skill-layouts-focus ~/skill-layouts-copilot-check ~/skill-layouts-regression
 ```
 
 Each round's `pilot/` becomes `<out>/<round>/<layout>/`, a results directory for each layout the round ran, with its
 runs that have a result. The runs' streams, logs, diffs and replies are copied byte for byte, `result.json` is
 rewritten in the new shape, and `review/scores.json` becomes each layout's `reviews.json`. The review packets, the
-results from before a reparse, the earlier scores and summaries, and `compare.md` stay in the originals only.
+results from before a reparse, the earlier scores and summaries, `compare.md` and the archive of the focus round's
+results from before `--rescore-checks` stay in the originals only.
 `<out>/<round>/manifest.json` lists every original file once, with its SHA-256, and what became of it.
 
 The conversion refuses to convert anything unless each request is its case: its prompt is the case's `prompt.md`, its
 fixture is its project's `fixture/`, its reference solution is `expected/`, and the checklist's items it exercises are
-the case's rules. That's what makes the request hashes in the converted `conditions.json` true of the runs. It
+the case's rules. So the converted `conditions.json` records each case's request hash as the specs have it today,
+which is the request as the rounds' runs were given it, but for the runs made with an earlier version of a fixture:
+the focus round's request 9 runs from before `CalculationJobs` moved to `system-under-test/`. Its rules hash is that
+of `conventions.ts` as it is today, which scored the runs, but for `reuses-existing-helpers`, which their checks
+predate. Since that's never a specs directory's rules hash, a converted round's rule verdicts never look comparable
+with a new run's. It
 refuses a run whose stream, parsed again, doesn't give the skill reads its `result.json` recorded, a field of a
 `result.json` it has no place for, and a verdict of the reviewer's on a run it doesn't convert, which no
 `reviews.json` would keep. It reads every results file it writes back through its schema.
 
 On the three rounds the reviewer scored, `--calibrate --dry-run` gives the judge the same briefs, with the same
 fingerprints and held-out verdicts, from the converted rounds as from the originals. The converted summaries have the
-same statistics as `--summarise` gave the originals, but for the conventions of focus's four layouts and regression's
+same statistics as `--summarise` gave the originals before it was deleted, but for the conventions of focus's four layouts and regression's
 two: they count the reviewer's verdicts on `reuses-existing-helpers`, 28 fails, which the old summary left out,
 since the runs' checks predate the item.
 

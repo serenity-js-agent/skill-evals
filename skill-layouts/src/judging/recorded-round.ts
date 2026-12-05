@@ -118,7 +118,12 @@ export class RecordedRounds {
         const runs = resultsDirectories
             .flatMap(results => {
                 const reviews = results.reviews();
-                return (results.plan() ?? []).map(planned => ({ results, planned, review: reviews[planned.id] ?? {} }));
+                const plan = results.plan() ?? [];
+                const unplanned = Object.keys(reviews).filter(id => ! plan.some(planned => planned.id === id));
+                if (unplanned.length > 0) {
+                    throw new Error(`${ join(results.directory, 'reviews.json') } has the reviewer's verdicts on ${ unplanned.join(', ') }, which ${ join(results.directory, ResultsDirectory.planFile) } doesn't plan`);
+                }
+                return plan.map(planned => ({ results, planned, review: reviews[planned.id] ?? {} }));
             })
             .sort((one, other) => one.planned.order - other.planned.order);
         RecordedRounds.refuseRepeats(name, runs);
@@ -175,7 +180,10 @@ export class RecordedRounds {
             ? this.filesystem.entriesUnder(directory).filter(entry => entry === `${ dirname(entry) }/${ ResultsDirectory.planFile }` && ! dirname(entry).includes('/')).map(entry => join(directory, dirname(entry)))
             : [];
         if (inside.length === 0) {
-            throw new Error(`${ directory } isn't a round's results: it has no ${ ResultsDirectory.planFile }, and no directory in it has one`);
+            const original = this.filesystem.exists(join(directory, 'mapping.json'))
+                ? '. It has a mapping.json, as the layouts evaluation recorded its rounds: convert them first, with scripts/convert-rounds.ts'
+                : '';
+            throw new Error(`${ directory } isn't a round's results: it has no ${ ResultsDirectory.planFile }, and no directory in it has one${ original }`);
         }
         return inside.sort();
     }

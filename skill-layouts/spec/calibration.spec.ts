@@ -292,7 +292,7 @@ describe('calibrating the judge', () => {
             const original = join(root, 'regression', 'pilot');
             write(join(original, 'mapping.json'), '[]');
 
-            expect(() => at(original)).toThrow(`${ original } isn't a round's results: it has no plan.json, and no directory in it has one`);
+            expect(() => at(original)).toThrow(`${ original } isn't a round's results: it has no plan.json, and no directory in it has one. It has a mapping.json, as the layouts evaluation recorded its rounds: convert them first, with scripts/convert-rounds.ts`);
             expect(() => at(join(root, 'nothing'))).toThrow(`${ join(root, 'nothing') } isn't a round's results`);
         });
 
@@ -300,6 +300,12 @@ describe('calibrating the judge', () => {
             write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: { structure: { verdict: 'Pass', heldOut: true } } }));
 
             expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') }: aaaaaaaa.structure.verdict is "Pass", not one of pass, fail, n/a`);
+        });
+
+        it("refuses the reviewer's verdicts on a run the plan doesn't have, which would be lost", () => {
+            write(join(round, 'reviews.json'), JSON.stringify({ aaaaaaaa: reviewOf({ structure: 'pass' }), dddddddd: reviewOf({ structure: 'fail' }) }));
+
+            expect(() => at(round)).toThrow(`${ join(round, 'reviews.json') } has the reviewer's verdicts on dddddddd, which ${ join(round, 'plan.json') } doesn't plan`);
         });
 
         it('refuses a reviewed run without its diff', () => {
