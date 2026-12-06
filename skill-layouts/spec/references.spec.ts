@@ -1,32 +1,22 @@
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { checkReferences, parseArguments } from '../src/cli.ts';
-import { evalRoot } from '../src/layouts.ts';
 import { madeWrong, markersIn, referenceFilesOf } from '../src/references.ts';
-import { loadRequests } from '../src/requests.ts';
 
-describe('the reference solutions', () => {
+describe('a reference solution', () => {
 
-    const { requests, heldBack } = loadRequests();
-    const all = [ ...requests, ...heldBack ];
+    const expected = join(import.meta.dirname, 'fixtures', 'specs', 'cases', 'greet-a-visitor', 'expected');
 
-    it('cover every request, held back or not, in fixtures/reference-solutions/<request id>/', () => {
-        expect(all.filter(({ id }) => ! existsSync(join(evalRoot, 'fixtures', 'reference-solutions', id))).map(({ id }) => id)).toEqual([]);
+    it('is read from its directory, by its files\' paths in it', () => {
+        expect([ ...referenceFilesOf(expected).keys() ]).toEqual([ 'spec/greeting.spec.ts', 'src/greeting.ts' ]);
+        expect(() => referenceFilesOf(join(expected, 'none'))).toThrow(`there's no reference solution in ${ join(expected, 'none') }`);
     });
 
-    it("mark the expected value of each, but the control's, once, with what makes it wrong", () => {
-        const marked = Object.fromEntries(all.map(({ id }) => [ id, markersIn(referenceFilesOf(id)).length ]));
-
-        expect(marked).toEqual(Object.fromEntries(all.map(({ id, needs }) => [ id, needs.length === 0 ? 0 : 1 ])));
-    });
-
-    it('can each be made wrong by its marker', () => {
-        for (const { id } of all.filter(({ needs }) => needs.length > 0)) {
-            expect(() => madeWrong(referenceFilesOf(id)), id).not.toThrow();
-        }
+    it('marks its expected value once, with what makes it wrong, which its marker can make', () => {
+        expect(markersIn(referenceFilesOf(expected))).toHaveLength(1);
+        expect(() => madeWrong(referenceFilesOf(expected))).not.toThrow();
     });
 });
 
@@ -73,15 +63,13 @@ describe('making a reference wrong', () => {
 
 describe('--check-references', () => {
 
-    it('takes --specs, the specs directory whose cases\' references it checks, and nothing else checks the requests\' any more', () => {
+    it('takes --specs, the specs directory whose cases\' references it checks, and nothing else', () => {
         expect(() => parseArguments([ '--check-references', '--serenity-js', '/clone', '--out', '/out' ], '/'))
             .toThrow("--check-references and --specs <dir> go together: the specs directory whose cases' references to check");
     });
 
-    it("doesn't combine with another command, since it runs no agent and no judge", () => {
-        for (const other of [ [ '--calibrate', '--rounds', 'r/pilot' ], [ '--calibrate' ], [ '--validate' ] ]) {
-            expect(() => parseArguments([ '--check-references', '--specs', '/specs', ...other, '--serenity-js', '/clone', '--out', '/out' ], '/'), other.join(' ')).toThrow(/^usage/);
-        }
+    it("doesn't combine with another command", () => {
+        expect(() => parseArguments([ '--check-references', '--specs', '/specs', '--validate', '--serenity-js', '/clone', '--out', '/out' ], '/')).toThrow(/^usage/);
     });
 
     it('refuses to check anything without the specs directory, when it\'s called without one', async () => {

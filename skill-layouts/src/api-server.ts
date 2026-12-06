@@ -6,13 +6,18 @@ import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 
 import { startDaemon } from './child-processes.ts';
-import { evalRoot } from './layouts.ts';
+import { evalRoot } from './config.ts';
 
 export interface ApiServerUrls {
     /** The math.js API's base URL, as the template's test script gives it to the scenarios */
     mathjs: string;
-    /** The Frankfurter API's base URL, which request 4's prompt names */
+    /** The Frankfurter API's base URL, for the cases whose `apis` name it */
     frankfurter: string;
+}
+
+/** `text` with `{{frankfurter}}` and `{{mathjs}}` replaced by the local API server's URLs, as in a prompt or a reference solution. */
+export function fillInUrls(text: string, urls: ApiServerUrls): string {
+    return text.replaceAll('{{frankfurter}}', urls.frankfurter).replaceAll('{{mathjs}}', urls.mathjs);
 }
 
 export interface ServerRequest {
@@ -104,17 +109,3 @@ export function serverRequestsOf(requests: ServerRequest[], agent: number): { ag
     return { agent, checks: requests.slice(agent).filter(request => ! request.probe).length };
 }
 
-/**
- * Why a run can't be scored when the local API server didn't answer: the server, not the run's code, failed, so the
- * evaluation stops, with what the server printed and the last requests it logged.
- */
-export function localServerDown(runId: string, down: string[], server: Pick<ApiServer, 'requests' | 'output'>): Error {
-    const last = server.requests().slice(-10).map(request => `  ${ request.at } ${ request.method } ${ request.path }${ request.probe ? ' (probe)' : '' }`);
-    return new Error([
-        `run ${ runId }: the local API server didn't answer ${ down.join(', ') }, which is the harness's failure, not the run's.`,
-        'Its output:',
-        server.output().trim() || '(nothing)',
-        'Its last requests:',
-        ...(last.length > 0 ? last : [ '  (none)' ]),
-    ].join('\n'));
-}

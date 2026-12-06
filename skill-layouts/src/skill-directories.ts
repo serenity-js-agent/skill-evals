@@ -1,6 +1,6 @@
 // Where skills are kept: the project directories the agents read skills from, as each agent's adapter declares them,
 // and the packed packages' own skills/, in node_modules. A skill file is `<root>/<skill>/<file>.md` in one of them,
-// which is how the streams' reads are recognised, and what the review packets and the judge's inputs hide.
+// which is how the streams' reads are recognised.
 import type { ShellCommand } from './shell-command.ts';
 
 /** What an adapter says about where its agent reads skills from. */
@@ -53,10 +53,5 @@ export class SkillDirectories {
     /** The skill files `command` reads the contents of, in the order it reads them, from `cwd`, when it's known */
     filesReadBy(command: ShellCommand, cwd?: string): string[] {
         return command.fileReads(cwd).flatMap(path => this.fileAt(path) ?? []);
-    }
-
-    /** `text` with every path into a skill directory, and whatever of it follows, replaced by `replacement` */
-    withPathsReplaced(text: string, replacement: string): string {
-        return text.replace(new RegExp(`${ this.anyRoot }\\/[\\w./-]*`, 'g'), replacement);
     }
 }

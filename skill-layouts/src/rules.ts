@@ -1,8 +1,8 @@
 // The rules of a specs directory, and the verdicts their patterns give. A rule is rules/<rule>/: a README.md, whose
 // frontmatter says what the rule asks for and which practice it comes from, and whose text is the rule and why. A
 // pattern rule also has rule.yml, an ast-grep rule that finds violations, and applies.yml, one that finds the code the
-// rule applies to, without which it could never pass. A rule with the README alone is the judge's to score. Every rule has examples of each verdict it gives,
-// in pass/, fail/ and n-a/, which the same code that scores runs checks.
+// rule applies to, without which it could never pass. A rule with the README alone isn't scored, for now. Every rule
+// has examples of each verdict it gives, in pass/, fail/ and n-a/, which the same code that scores runs checks.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
@@ -10,13 +10,23 @@ import { Lang, type NapiConfig, parse, type SgNode } from '@ast-grep/napi';
 import { parse as parseYaml } from 'yaml';
 
 import type { run as runCommand } from './child-processes.ts';
-import type { ChangedFile, SourceFile } from './conventions.ts';
 import { GIT_SETTINGS, gitEnvironment } from './git.ts';
-import type { JudgeRule } from './judging/brief.ts';
-import { Verdict } from './judging/verdict.ts';
 import { addedLinesOf } from './project.ts';
 import { aString, type Check, expecting, Invalid, oneOf, onlyFields, problemsIn } from './records.ts';
 import { filesUnder } from './tree.ts';
+import { Verdict } from './verdict.ts';
+
+/** A file of a project, by its path in it */
+export interface SourceFile {
+    path: string;
+    content: string;
+}
+
+/** A file a change added or changed, with the lines it added */
+export interface ChangedFile extends SourceFile {
+    /** The 1-based numbers of the lines the change added or changed */
+    addedLines: Set<number>;
+}
 
 /** Where a violation doesn't count, because the project already did the same before the change */
 export type FollowsTheProject = 'file' | 'project';
@@ -62,7 +72,7 @@ class Finding {
         this.isAdded = Array.from({ length: end.line - start.line + 1 }, (_, index) => start.line + 1 + index).some(line => addedLines.has(line));
     }
 
-    /** As conventions.ts gives its evidence: `<file>:<line>: <the code's first line>` */
+    /** Evidence, as a verdict gives it: `<file>:<line>: <the code's first line>` */
     toString(): string {
         return `${ this.file.path }:${ this.node.range().start.line + 1 }: ${ this.node.text().split('\n')[0].trim() }`;
     }
@@ -97,7 +107,7 @@ export class PatternVerdict {
 /**
  * Which violations don't count, by followsTheProject. With `file`, those in a file that had one on a line the change
  * didn't add. With `project`, all of them, when any file had one before the change, or a changed file has one on a
- * line the change didn't add. That's what conventions.ts's alreadyIn and actorNamesBefore do for two of its items.
+ * line the change didn't add.
  */
 const EXEMPTIONS: Record<FollowsTheProject, (violations: readonly Finding[], hadBefore: () => boolean) => (violation: Finding) => boolean> = {
     file: violations => {
@@ -113,7 +123,7 @@ const EXEMPTIONS: Record<FollowsTheProject, (violations: readonly Finding[], had
 /**
  * A rule's ast-grep patterns: rule.yml's, which find violations, and applies.yml's, which find the code the rule
  * applies to. Only the lines a change added count: it fails when a violation is on one, passes otherwise when code the
- * rule applies to is, and is n/a otherwise, as conventions.ts decides.
+ * rule applies to is, and is n/a otherwise.
  */
 export class RulePatterns {
 
@@ -234,7 +244,7 @@ const RULE_ENTRIES: Entries = {
 };
 const EXAMPLE_ENTRIES: Entries = { before: 'directory', after: 'directory', 'request.md': 'file', 'reply.md': 'file' };
 
-const PATTERN_OR_JUDGE = 'a pattern rule has both, and a rule the judge scores has README.md only';
+const PATTERNS_OR_README = 'a pattern rule has both, and a rule without patterns has README.md only';
 
 /** The frontmatter of a rule's README.md */
 export interface RuleFrontmatter {
@@ -309,8 +319,8 @@ export class Rule {
         const hasApplies = existsSync(join(directory, 'applies.yml'));
         if (hasRule !== hasApplies) {
             problems.push(hasRule
-                ? `${ shown } has rule.yml, but no applies.yml: ${ PATTERN_OR_JUDGE }`
-                : `${ shown } has applies.yml, but no rule.yml: ${ PATTERN_OR_JUDGE }`);
+                ? `${ shown } has rule.yml, but no applies.yml: ${ PATTERNS_OR_README }`
+                : `${ shown } has applies.yml, but no rule.yml: ${ PATTERNS_OR_README }`);
         }
         const applies = isFile(join(directory, 'applies.yml')) && hasRule
             ? Rule.ruleFile(join(directory, 'applies.yml'), `${ shown }/applies.yml`, `${ name }.applies`, "the rule's directory and .applies", problems)
@@ -396,9 +406,9 @@ export class Rule {
     readonly name: string;
     /** Undefined when the README has none, or it's wrong */
     readonly frontmatter: RuleFrontmatter | undefined;
-    /** The README after the frontmatter: the rule and why, for the judge and for people */
+    /** The README after the frontmatter: the rule and why, for people */
     readonly text: string;
-    /** rule.yml's and applies.yml's patterns; undefined for a rule the judge scores, or one whose files are wrong */
+    /** rule.yml's and applies.yml's patterns; undefined for a rule without patterns, or one whose files are wrong */
     readonly patterns: RulePatterns | undefined;
     readonly examples: readonly Example[];
     /** What's wrong with the rule's files, each with its path in the specs directory */
@@ -413,22 +423,9 @@ export class Rule {
         this.problems = problems;
     }
 
-    /** Whether the judge scores it: a rule with its README alone, and no patterns */
-    isJudged(): boolean {
-        return this.patterns === undefined;
-    }
-
-    /** The rule as the judge reads it: its name, its title and its text */
-    judgeRule(): JudgeRule {
-        return {
-            id: this.name,
-            readme: [ `# ${ this.name }`, '', ...(this.frontmatter ? [ this.frontmatter.title, '' ] : []), this.text ].join('\n'),
-        };
-    }
-
     /**
-     * Each example the patterns give another verdict than its directory says, with the verdict and its evidence. The
-     * judge's rules have none: CI doesn't judge their examples, since a judge session costs credits.
+     * Each example the patterns give another verdict than its directory says, with the verdict and its evidence. A
+     * rule without patterns has none: nothing scores it yet.
      */
     exampleProblems(diff: DirectoryDiff): string[] {
         const patterns = this.patterns;

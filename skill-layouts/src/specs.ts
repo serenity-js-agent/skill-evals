@@ -7,12 +7,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
-import type { ApiServerUrls } from './api-server.ts';
+import { type ApiServerUrls, fillInUrls } from './api-server.ts';
 import { gitEntryProblem, isGitEntry } from './git.ts';
 import { type Api, APIS } from './outcome.ts';
 import { aCommit, aString, type Check, entriesOf, expecting, listOf, oneOf, onlyFields, parseJson, problemsIn } from './records.ts';
 import { madeWrong, markersIn, referenceFilesOf } from './references.ts';
-import { fillInUrls } from './requests.ts';
 import { type DirectoryDiff, type Entries, entryProblems, isDirectory, isFile, Rule, SKILL_FILE } from './rules.ts';
 import { isReservedVariable } from './runs.ts';
 import { isVariableName, projectPathProblem } from './working-copy-paths.ts';
@@ -99,7 +98,7 @@ export class Case {
 
     /** At most one `// wrong:` marker, with the value it makes wrong on its line; a reference without one is only checked to pass */
     private static markerProblems(expected: string, shown: string): string[] {
-        const files = referenceFilesOf('.', expected);
+        const files = referenceFilesOf(expected);
         const markers = markersIn(files);
         if (markers.length > 1) {
             return [ `${ shown } has ${ markers.length } markers of its expected value, and may have one at most` ];
@@ -228,9 +227,9 @@ const TOP_LEVEL = [ 'cases', 'rules', 'projects' ] as const;
 /**
  * Every symbolic link under `cases/`, `projects/` and `rules/`, each as a problem naming its path, hidden ones
  * included. The harness copies and reads those trees, and writes over them, outside the checks' sandbox, so a link in
- * one could read or write a file outside the specs directory: a rule's examples are read and copied into what the
- * judge is given, as a case's reference and a project's fixture are copied into a working copy. Refusing them keeps
- * the trees to real files and directories, whatever a link points at, or is called.
+ * one could read or write a file outside the specs directory: a case's reference and a project's fixture are
+ * copied into a working copy. Refusing them keeps the trees to real files and directories, whatever a link points at,
+ * or is called.
  */
 function linkProblems(directory: string): string[] {
     const links: string[] = [];
@@ -259,9 +258,7 @@ function linkProblems(directory: string): string[] {
  * Every .git under `cases/`, `projects/` and `rules/`, a directory or a file, in any case, hidden or not, each as a
  * problem naming its path. git takes one for a repository's, and the harness runs git in those trees, outside the
  * checks' sandbox, so a repository's configuration there could name a command for it to run. One beside them is the
- * specs directory's own clone, which the harness doesn't run git in, but for the one-off conversion of the recorded
- * rounds, which reads its commit and status with GIT_SETTINGS, without the user's or the system's configuration. The
- * clone's own configuration still applies, so the conversion is for a clone of the person's own.
+ * specs directory's own clone, which the harness doesn't run git in.
  */
 function gitEntryProblems(directory: string): string[] {
     const problems: string[] = [];
