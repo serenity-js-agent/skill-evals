@@ -1,6 +1,8 @@
 // The results format: the files of a results directory, which holds the runs of one condition, as zod schemas, with
 // their types inferred from them. Every field is required: a value only some runs have is a list, or null with a
 // meaning, never an optional field. results-directory.ts says where each file is.
+import { posix, win32 } from 'node:path';
+
 import { z } from 'zod';
 
 import { AGENTS } from '../agents/index.ts';
@@ -77,9 +79,18 @@ export type RunRecord = z.infer<typeof RunRecord>;
 
 const integrities = z.record(aString, aString, { error: 'an object' });
 
+/** A path from the home directory to a directory in it, rather than to the home directory itself, or out of it */
+function isInTheHomeDirectory(path: string): boolean {
+    const normalised = posix.normalize(path.replaceAll('\\', '/'));
+    // absolute on any system, as a POSIX path or a Windows one, whichever system reads it
+    const absolute = posix.isAbsolute(normalised) || win32.isAbsolute(path) || /^[A-Za-z]:/.test(path);
+    return ! absolute && normalised !== '.' && normalised !== './' && ! normalised.split('/').includes('..');
+}
+
 /** Where the packages the runs installed came from, and each installed tarball's npm integrity hash */
 export const PackageSourceRecord = z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('checkouts'), checkouts: z.array(z.strictObject({ path: aString, commit }, { error: 'an object' }), { error: 'a list' }), tarballs: integrities }),
+    // a checkout's path is relative to the home directory, so the results name nobody's
+    z.strictObject({ kind: z.literal('checkouts'), checkouts: z.array(z.strictObject({ path: aString.refine(isInTheHomeDirectory, { error: 'a path relative to the home directory' }), commit }, { error: 'an object' }), { error: 'a list' }), tarballs: integrities }),
     z.strictObject({ kind: z.literal('workspace'), root: aString, commit, tarballs: integrities }),
     z.strictObject({ kind: z.literal('registry'), versions: z.record(aString, aString, { error: 'an object' }), tarballs: integrities }),
 ], { error: 'one of checkouts, workspace, registry' });
