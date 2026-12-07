@@ -1,7 +1,7 @@
-// A specs directory is untrusted, and git takes a .git it finds for a repository, whose configuration can name a
-// command for git to run: a diff driver's textconv, an fsmonitor, a hook. The harness runs git in a specs directory's
-// examples, outside the checks' sandbox, so none of that may reach it, from the specs directory or from whoever runs
-// the harness.
+// git takes a .git it finds for a repository, such as a clone left in a specs directory's example, whose configuration
+// can name a command for git to run: a diff driver's textconv, an fsmonitor, a hook. The harness runs git in a specs
+// directory's examples, outside the checks' sandbox, so none of that may reach it, from the specs directory or from
+// whoever runs the harness.
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { run } from '../src/child-processes.ts';
-import { checkReferences, parseArguments, validateSpecs } from '../src/cli.ts';
+import { checkReferences, type CheckReferencesArguments } from '../src/commands/check-references.ts';
+import { validateSpecs } from '../src/commands/validate.ts';
 import { filesIn, gitDirectoryDiff } from '../src/rules.ts';
 import { Specs } from '../src/specs.ts';
 
@@ -69,13 +70,13 @@ describe('a .git in a specs directory', () => {
         expect(existsSync(marker)).toBe(true);
     });
 
-    it('is refused by --validate, which runs nothing it names', () => {
+    it('is refused by validate, which runs nothing it names', () => {
         expect(() => validateSpecs(specs, () => undefined)).toThrow(`${ specs } has 1 problem:\n  ${ problem }`);
         expect(existsSync(marker)).toBe(false);
     });
 
-    it('is refused by --check-references --specs, which runs nothing it names', async () => {
-        const args = parseArguments([ '--check-references', '--specs', specs, '--serenity-js', '/no-such-clone', '--out', join(root, 'out') ], '/');
+    it('is refused by check-references, which runs nothing it names', async () => {
+        const args: CheckReferencesArguments = { specs, serenityJs: '/no-such-clone', out: join(root, 'out'), template: '/no-such-template', work: '/no-such-work', unsandboxed: false };
 
         await expect(checkReferences(args, { sandboxProblems: () => [] })).rejects.toThrow(`${ specs } has 1 problem:\n  ${ problem }`);
         expect(existsSync(marker)).toBe(false);
@@ -103,6 +104,12 @@ describe('a .git in a specs directory', () => {
             'cases/greet-a-visitor/expected/.git is a .git, which a specs directory may not have: git would take it for a repository\'s, and run what its configuration names',
             'projects/greeter/fixture/src/.GIT is a .git, which a specs directory may not have: git would take it for a repository\'s, and run what its configuration names',
         ]);
+    });
+
+    it("is refused once, without the .git directories inside it, as a clone's submodules have them", () => {
+        mkdirSync(join(specs, EXAMPLE, '.git', 'modules', 'sub', '.git'), { recursive: true });
+
+        expect(Specs.read(specs, () => '').validate()).toEqual([ problem ]);
     });
 
     it('is allowed beside cases/, rules/ and projects/, where a specs directory that is a clone of its own has it', () => {
@@ -139,7 +146,7 @@ describe('the git that diffs an example', () => {
 
     const added = /^\+export const greeting = 'Hello!';$/m;
 
-    it("doesn't use a repository it finds in the example, even one --validate hasn't refused", () => {
+    it("doesn't use a repository it finds in the example, even one validate hasn't refused", () => {
         setUpGit([ 'init', '--quiet' ], example);
         setUpGit([ 'config', 'diff.planted.textconv', leavesMarker(marker) ], example);
         writeFileSync(join(example, '.git', 'info', 'attributes'), '* diff=planted\n');

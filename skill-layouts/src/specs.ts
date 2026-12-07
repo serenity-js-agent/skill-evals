@@ -5,15 +5,19 @@
 // it, each problem with its file, without a template, a checkout or the network.
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { join } from 'node:path';
+
+import fg from 'fast-glob';
+import { z } from 'zod';
 
 import { type ApiServerUrls, fillInUrls } from './api-server.ts';
-import { gitEntryProblem, isGitEntry } from './git.ts';
+import { gitEntryProblem } from './git.ts';
 import { type Api, APIS } from './outcome.ts';
-import { aCommit, aString, type Check, entriesOf, expecting, listOf, oneOf, onlyFields, parseJson, problemsIn } from './records.ts';
 import { madeWrong, markersIn, referenceFilesOf } from './references.ts';
 import { type DirectoryDiff, type Entries, entryProblems, isDirectory, isFile, Rule, SKILL_FILE } from './rules.ts';
 import { isReservedVariable } from './runs.ts';
+import { parseJson, problemsIn, recordOf } from './schemas/problems.ts';
+import { gitEntriesUnder, WALK } from './tree.ts';
 import { isVariableName, projectPathProblem } from './working-copy-paths.ts';
 
 /** cases/<case>/case.json. The prompt is cases/<case>/prompt.md, and the reference solution is cases/<case>/expected/ */
@@ -51,28 +55,39 @@ export interface ProjectDefinition {
     ignored?: string[];
 }
 
-const CASE = onlyFields({
+const aString = z.string({ error: 'a string' });
+const listOf = <T extends z.ZodType>(item: T) => z.array(item, { error: 'a list' });
+
+/**
+ * A commit, as the files the harness reads name one: hexadecimal, and nothing else. That's what keeps it out of the
+ * syntax a command would read it as something other than an object: no `-` to make it an option, which
+ * `git archive --output=<file>` would answer by truncating that file before failing, and no `:`, `..` or `@{` to make
+ * it a path or another revision. It takes any length, since how far a commit is abbreviated says nothing about that.
+ */
+const aCommit = z.string({ error: 'a commit SHA, as hexadecimal' }).regex(/^[0-9a-f]+$/, { error: 'a commit SHA, as hexadecimal' });
+
+const SKILL_FILE_EXPECTED = 'a skill file, as <package>/<skill>/<path>';
+
+const CASE = z.strictObject({
     kind: aString,
     project: aString,
     rules: listOf(aString),
-    skills: listOf(expecting('a skill file, as <package>/<skill>/<path>', value => typeof value === 'string' && SKILL_FILE.test(value))),
-    apis: listOf(oneOf(APIS)),
-});
+    skills: listOf(z.string({ error: SKILL_FILE_EXPECTED }).regex(SKILL_FILE, { error: SKILL_FILE_EXPECTED })),
+    apis: listOf(z.enum(APIS, { error: `one of ${ APIS.join(', ') }` })),
+}, { error: 'an object' });
 
-const PROJECT = onlyFields(
-    { template: onlyFields({ repository: aString, commit: aCommit }) },
-    {
-        replacements: listOf(onlyFields({ file: aString, text: aString, with: aString })),
-        directories: entriesOf(aString),
-        ignored: listOf(aString),
-    },
-);
+const PROJECT = z.strictObject({
+    template: z.strictObject({ repository: aString, commit: aCommit }, { error: 'an object' }),
+    replacements: listOf(z.strictObject({ file: aString, text: aString, with: aString }, { error: 'an object' })).optional(),
+    directories: recordOf(aString).optional(),
+    ignored: listOf(aString).optional(),
+}, { error: 'an object' });
 
-/** `location`'s JSON, as `file` names it, when it passes the check; otherwise undefined, with what's wrong with it in `problems` */
-function readJson<T>(location: string, file: string, check: Check, problems: string[]): T | undefined {
+/** `location`'s JSON, as `file` names it, when it passes `schema`; otherwise undefined, with what's wrong with it in `problems` */
+function readJson<T>(location: string, file: string, schema: z.ZodType<T>, problems: string[]): T | undefined {
     try {
         const json = parseJson(readFileSync(location, 'utf8'), file);
-        const found = problemsIn(json, check, file);
+        const found = problemsIn(schema, json, file);
         problems.push(...found);
         return found.length === 0 ? json as T : undefined;
     }
@@ -232,26 +247,13 @@ const TOP_LEVEL = [ 'cases', 'rules', 'projects' ] as const;
  * or is called.
  */
 function linkProblems(directory: string): string[] {
-    const links: string[] = [];
-    const walk = (location: string): void => {
-        for (const entry of readdirSync(location, { withFileTypes: true })) {
-            // a hidden entry is checked like any other: the copies the harness makes keep a link whatever it's called.
-            // There's no .git to skip: Specs.read refuses one before it gets here
-            const path = join(location, entry.name);
-            if (entry.isSymbolicLink()) {
-                links.push(`${ relative(directory, path).split(sep).join('/') } is a symbolic link, which a specs directory may not have`);
-            }
-            else if (entry.isDirectory()) {
-                walk(path);
-            }
-        }
-    };
-    for (const top of [ 'cases', 'projects', 'rules' ] as const) {
-        if (isDirectory(join(directory, top))) {
-            walk(join(directory, top));
-        }
-    }
-    return links.sort();
+    // a hidden entry is checked like any other: the copies the harness makes keep a link whatever it's called.
+    // There's no .git to skip: Specs.read refuses one before it gets here
+    const tops = TOP_LEVEL.filter(top => isDirectory(join(directory, top)));
+    return fg.sync(tops.map(top => `${ top }/**`), { ...WALK, cwd: directory, onlyFiles: false, objectMode: true })
+        .filter(entry => entry.dirent.isSymbolicLink())
+        .map(entry => `${ entry.path } is a symbolic link, which a specs directory may not have`)
+        .sort();
 }
 
 /**
@@ -261,25 +263,8 @@ function linkProblems(directory: string): string[] {
  * specs directory's own clone, which the harness doesn't run git in.
  */
 function gitEntryProblems(directory: string): string[] {
-    const problems: string[] = [];
-    const walk = (location: string): void => {
-        for (const entry of readdirSync(location, { withFileTypes: true })) {
-            const path = join(location, entry.name);
-            if (isGitEntry(entry.name)) {
-                problems.push(gitEntryProblem(relative(directory, path).split(sep).join('/')));
-            }
-            // a link isn't followed, which linkProblems refuses where it matters
-            else if (entry.isDirectory()) {
-                walk(path);
-            }
-        }
-    };
-    for (const top of TOP_LEVEL) {
-        if (isDirectory(join(directory, top))) {
-            walk(join(directory, top));
-        }
-    }
-    return problems.sort();
+    // a link isn't followed, which linkProblems refuses where it matters
+    return TOP_LEVEL.flatMap(top => isDirectory(join(directory, top)) ? gitEntriesUnder(join(directory, top)).map(path => gitEntryProblem(`${ top }/${ path }`)) : []).sort();
 }
 
 /** A specs directory, with everything wrong with it. */

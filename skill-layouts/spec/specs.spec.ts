@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { run } from '../src/child-processes.ts';
-import { parseArguments, validateSpecs } from '../src/cli.ts';
+import { validateSpecs } from '../src/commands/validate.ts';
 import { gitDirectoryDiff } from '../src/rules.ts';
 import { Specs } from '../src/specs.ts';
 import { hashOf } from '../src/tree.ts';
@@ -139,6 +139,13 @@ describe('a specs directory', () => {
                 'projects/ is missing: a specs directory has cases/, rules/ and projects/',
                 `${ CASE_JSON }: project is "greeter", which isn't in projects/`,
             ] ],
+            [ 'a top-level directory is a file', () => {
+                rmSync(path('projects'), { recursive: true });
+                write('projects', '');
+            }, [
+                'projects/ is missing: a specs directory has cases/, rules/ and projects/',
+                `${ CASE_JSON }: project is "greeter", which isn't in projects/`,
+            ] ],
             [ 'a case has no prompt', () => rmSync(path(`${ CASE }/prompt.md`)), [
                 `${ CASE }/prompt.md is missing`,
             ] ],
@@ -226,10 +233,30 @@ describe('a specs directory', () => {
             ] ],
             [ "project.json's fields are wrong", () => editJson('projects/greeter/project.json', json => {
                 delete (json.template as Record<string, unknown>).commit;
-                json.directories = { VISITORS_DIR: 1 };
+                json.directories = { VISITORS_DIR: 1, 'NOT A NAME': 2 };
             }), [
                 'projects/greeter/project.json: template.commit is missing',
                 'projects/greeter/project.json: directories.VISITORS_DIR is 1, not a string',
+                'projects/greeter/project.json: directories["NOT A NAME"] is 2, not a string',
+            ] ],
+            [ "project.json's commit isn't a string, and a directory's key is __proto__", () => editJson('projects/greeter/project.json', json => {
+                (json.template as Record<string, unknown>).commit = 123;
+                json.directories = JSON.parse('{ "__proto__": 1 }');
+            }), [
+                'projects/greeter/project.json: template.commit is 123, not a commit SHA, as hexadecimal',
+                'projects/greeter/project.json: directories.__proto__ is 1, not a string',
+            ] ],
+            [ "project.json's directories are a list, whose entries would otherwise pass as an object's", () => editJson('projects/greeter/project.json', json => {
+                json.directories = [ 'visitors' ];
+            }), [
+                'projects/greeter/project.json: directories is ["visitors"], not an object',
+            ] ],
+            [ "project.json's directories aren't an object, and it has a field whose name a dot can't show", () => editJson('projects/greeter/project.json', json => {
+                json.directories = null;
+                json['ignored.paths'] = [];
+            }), [
+                'projects/greeter/project.json: directories is null, not an object',
+                'projects/greeter/project.json: ["ignored.paths"] isn\'t a field it takes: template, replacements, directories, ignored',
             ] ],
             [ "project.json's paths aren't inside the project", () => editJson('projects/greeter/project.json', json => {
                 json.directories = { SHARED_DIR: '../shared', ROOT_DIR: '.', ABSOLUTE_DIR: '/tmp/visitors', EMPTY_DIR: '' };
@@ -378,14 +405,7 @@ describe('a specs directory', () => {
         });
     });
 
-    describe('--validate', () => {
-
-        it('takes the specs directory, and nothing else: no results, template or checkout', () => {
-            expect(parseArguments([ '--validate', '--specs', 'specs' ], '/work')).toMatchObject({ validateOnly: true, specs: '/work/specs' });
-            expect(() => parseArguments([ '--validate' ], '/work')).toThrow('--validate and --specs <dir> go together');
-            expect(() => parseArguments([ '--specs', 'specs', '--out', '/out' ], '/work')).toThrow(/--specs <dir> goes with --validate or --check-references[\s\S]+usage/);
-            expect(() => parseArguments([ '--validate', '--specs', 'specs', '--pilot' ], '/work')).toThrow(/usage/);
-        });
+    describe('validate', () => {
 
         it('says what it checked, when the specs are valid', () => {
             const logged: string[] = [];

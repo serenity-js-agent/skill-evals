@@ -52,11 +52,14 @@ summary, as types that hold their data and the behaviour that uses it. `skill-la
   verdict on a change, rather than functions elsewhere filtering plain structs. Compute a derived value once, where
   its data is, rather than every time it's needed
 - **Dependencies are given at construction**: the process runner, the clock, the log, random names, the
-  environment, and the filesystem. A class doesn't import them, and they don't travel in options bags. The command
-  line is where they're chosen, as `checkCaseReferences` in `cli.ts` composes a `CaseReferenceChecks`. A class that
-  reads or writes files takes only the operations of `Filesystem`, in `filesystem.ts`, that it uses, as a
-  `Pick<Filesystem, …>`. `cli.ts` gives it `nodeFilesystem()`; a spec can give it an in-memory one, as
+  environment, and the filesystem. A class doesn't import them, and they don't travel in options bags. A command is
+  where they're chosen, as `checkCaseReferences`, in `commands/check-references.ts`, composes a `CaseReferenceChecks`.
+  A class that reads or writes files takes only the operations of `Filesystem`, in `filesystem.ts`, that it uses, as a
+  `Pick<Filesystem, …>`. The command gives it `nodeFilesystem()`; a spec can give it an in-memory one, as
   `spec/memory-filesystem.ts` is
+- **Each command is a module of its own**, in `commands/`, as yargs composes them in `cli.ts`: its arguments, its
+  options and what it does, as `validate.ts` and `check-references.ts` are. Adding a command adds a module, and one
+  `.command(…)` in `cli.ts`
 - **No module-level mutable state, and no module-level configuration.** Only true constants live at a module's top
   level, such as a validator or a file's fixed name. A timeout, a number of repeats or a model is configuration: a
   constructor argument, with its default where the class is defined, or a field of `config.json`
@@ -64,13 +67,17 @@ summary, as types that hold their data and the behaviour that uses it. `skill-la
   verdict is one of a list of directories, each with its verdict, so adding one adds an entry, and each agent is an
   adapter of its own
 - **Files the harness reads are validated field by field**, so that a malformed field is reported by its path in the
-  file, whichever file it's in: the results with zod schemas, in `src/results/schemas.ts`, whose issues
-  `src/schemas/problems.ts` reports as the harness's problem lines, and the other files with `records.ts`'s
-  combinators, until they move to zod too. They're read as strictly as their schema says. Don't make the harness's own
-  files lenient
+  file, whichever file it's in: each with a zod schema, such as those in `src/results/schemas.ts`, whose issues
+  `src/schemas/problems.ts` reports as the harness's problem lines. Every schema says what it expects as its error,
+  objects and lists too, such as `z.string({ error: 'a string' })` and `z.strictObject({ … }, { error: 'an object' })`,
+  or the line shows zod's own message. In the specs directory's files, an object whose keys are anything and whose
+  values are checked is a `recordOf`, not a `z.record`, which skips a key `__proto__` without checking its value, since
+  the harness uses the file as it read it, not zod's output. They're read as strictly as their schema says, but for
+  `config.json`, which keeps fields it doesn't take, so a file from before a field was removed still reads. Don't make
+  the harness's other files lenient
 - **Parameter properties aren't allowed**: the TypeScript configuration has `erasableSyntaxOnly`, since Node.js runs
   the sources as they are. Declare each field, and assign it in the constructor
 
-The older modules, such as `runs.ts`, `project.ts` and `cli.ts`, are written as functions over plain structs. **They
-move to this style when a pull request changes them**, one module at a time, as part of that change. Don't rewrite them
-in one sweep.
+The older modules, such as `runs.ts`, `project.ts` and `commands/check-references.ts`, are written as functions over
+plain structs. **They move to this style when a pull request changes them**, one module at a time, as part of that
+change. Don't rewrite them in one sweep.
