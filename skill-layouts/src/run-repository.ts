@@ -1,0 +1,147 @@
+// A run's working copy as a git repository of the harness's own, so that what the agent changed is a diff: against
+// the commit the run started from, rather than HEAD, so an agent that commits its own work is still scored on it.
+//
+// The agent writes anything in its working copy, so nothing there decides what the harness's git does. Its repository
+// is outside the working copy, so the agent's own .git, and the configuration in it, isn't the harness's. The paths
+// the diff leaves out are literal pathspecs, with --force, so a .gitignore, an exclude file or a pattern of the
+// agent's hides nothing; the working copy's .gitattributes aren't read; and the diff runs no external diff or
+// textconv, and shows every file as text. git gets the host's basics, and none of its credentials.
+import { basename, join, posix } from 'node:path';
+
+import { adapterOf, AGENTS } from './agents/index.ts';
+import type { run as runCommand } from './child-processes.ts';
+import type { Filesystem } from './filesystem.ts';
+import { GIT_SETTINGS, gitEnvironment } from './git.ts';
+import { basicsOf } from './run-environment.ts';
+import { fingerprintOf, gitEntriesUnder } from './tree.ts';
+import { projectPathProblem } from './working-copy-paths.ts';
+
+// the agents' own directories, such as .kiro, whole, and the skill directories they read outside them, such as
+// .github/skills, as the adapters declare them
+const AGENT_DIRECTORIES = AGENTS.flatMap(agent => adapterOf(agent).skills.agentDirectories);
+const SKILL_DIRECTORIES = AGENTS.flatMap(agent => adapterOf(agent).skills.reads)
+    .filter(read => ! AGENT_DIRECTORIES.some(directory => read === directory || read.startsWith(`${ directory }/`)));
+
+/** What the harness installed, rather than what the agent changed */
+const INSTALLED = [ 'node_modules', 'package-lock.json', 'skills-lock.json' ];
+
+/** A path as the working copy has it: relative to its top, without `./`, `..` along it or a trailing slash */
+function normalised(path: string): string {
+    const relative = posix.normalize(path).replace(/^\.\//, '').replace(/\/+$/, '');
+    if (projectPathProblem(path) !== undefined || relative === '' || relative === '.') {
+        throw new Error(`a run's diff can't leave out ${ JSON.stringify(path) }, which isn't a path inside the project`);
+    }
+    return relative;
+}
+
+/**
+ * The paths a run's diff leaves out, each relative to the top of the working copy, and taken as a path, not a
+ * pattern: what the harness installed, the agents' own directories and the skills linked for them, and what the
+ * project's tests and code write, its `ignored` paths and its `directories`. Each once.
+ */
+export function exclusionsOf({ ignored = [], directories = {} }: { ignored?: readonly string[], directories?: Readonly<Record<string, string>> }): string[] {
+    return [ ...new Set([ ...INSTALLED, ...AGENT_DIRECTORIES, ...SKILL_DIRECTORIES, ...ignored, ...Object.values(directories) ].map(normalised)) ];
+}
+
+/** Where a run started: its commit, which its diff is against, the paths its diff leaves out, and its repository as it was */
+export interface RunStart {
+    readonly commit: string;
+    readonly exclusions: readonly string[];
+    /** The harness's repository of the run, as fingerprintOf has it, before the agent started */
+    readonly repository: string;
+}
+
+// the harness's commits are its own, whoever runs it, and sign nothing; attributes come from the empty tree, not the
+// working copy's .gitattributes; and no replace ref, of the agent's or anyone's, stands in for a commit
+const SETTINGS = [
+    '--no-replace-objects',
+    ...GIT_SETTINGS,
+    '-c', 'user.name=skill-layouts', '-c', 'user.email=skill-layouts@localhost', '-c', 'commit.gpgsign=false',
+    '-c', 'attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+];
+
+export class RunRepository {
+
+    private readonly run: typeof runCommand;
+    private readonly filesystem: Pick<Filesystem, 'remove' | 'writeFile'>;
+    private readonly host: NodeJS.ProcessEnv;
+    private readonly repositories: string;
+
+    /**
+     * `run` runs git; `host` is the environment whose basics git gets; `repositories` is where the repositories are,
+     * one for each working copy, named after it, outside them
+     */
+    constructor({ run, filesystem, host, repositories }: { run: typeof runCommand, filesystem: Pick<Filesystem, 'remove' | 'writeFile'>, host: NodeJS.ProcessEnv, repositories: string }) {
+        this.run = run;
+        this.filesystem = filesystem;
+        this.host = host;
+        this.repositories = repositories;
+    }
+
+    /**
+     * Commits `directory` as it is, before the agent's run, but for `exclusions`, in a new repository of the harness's,
+     * outside it. And gives the agent a repository in it, as a user's project has, with the same commit, which the
+     * agent may use as it likes: the harness doesn't read it.
+     */
+    start(directory: string, exclusions: readonly string[]): RunStart {
+        // a .git in the working copy, before its run, is one an earlier run's agent left in the project the runs copy:
+        // git would take it for the agent's repository, or the user's, and the harness's git would write in it
+        const [ planted ] = gitEntriesUnder(directory);
+        if (planted !== undefined) {
+            throw new Error(`${ join(directory, planted) } is a .git, which the working copy has before its run: an earlier run's agent may have left it in the project the runs copy`);
+        }
+        const gitDirectory = this.gitDirectoryOf(directory);
+        this.filesystem.remove(gitDirectory);
+        this.run('git', [ ...SETTINGS, 'init', '--quiet', '--bare', gitDirectory ], { env: this.environment() });
+        this.add(directory, exclusions);
+        this.git(directory, 'commit', '--quiet', '--allow-empty', '--message', 'before the run');
+
+        this.run('git', [ ...SETTINGS, 'init', '--quiet' ], { cwd: directory, env: this.environment() });
+        this.filesystem.writeFile(join(directory, '.git', 'info', 'exclude'), exclusions.map(path => `/${ path }`).join('\n') + '\n');
+        this.run('git', [ ...SETTINGS, 'add', '--all' ], { cwd: directory, env: this.environment() });
+        this.run('git', [ ...SETTINGS, 'commit', '--quiet', '--allow-empty', '--message', 'before the run' ], { cwd: directory, env: this.environment() });
+
+        return { commit: this.git(directory, 'rev-parse', 'HEAD').trim(), exclusions, repository: fingerprintOf(gitDirectory) };
+    }
+
+    /**
+     * What changed in `directory` since the run started, committed by the agent or not, but for what the run leaves out.
+     * It refuses a run whose agent changed the harness's repository, which it could only have reached by writing
+     * outside its working copy, by its fingerprint, before it runs git; and one whose agent left a repository of its
+     * own in the working copy but at its top, whose files git would only show as a commit.
+     */
+    diffSince(directory: string, start: RunStart): string {
+        this.refuseChanged(directory, start);
+        const [ nested ] = gitEntriesUnder(directory, start.exclusions).filter(path => path !== '.git');
+        if (nested !== undefined) {
+            throw new Error(`the agent left a repository in ${ nested }, which would hide the files in it from the diff`);
+        }
+        this.add(directory, start.exclusions);
+        return this.git(directory, 'diff', '--cached', '--no-ext-diff', '--no-textconv', '--text', start.commit);
+    }
+
+    private refuseChanged(directory: string, start: RunStart): void {
+        const gitDirectory = this.gitDirectoryOf(directory);
+        if (fingerprintOf(gitDirectory) !== start.repository) {
+            throw new Error(`the harness's repository of ${ basename(directory) }, ${ gitDirectory }, changed during the run, which only the agent could have changed: its diff is refused`);
+        }
+    }
+
+    private add(directory: string, exclusions: readonly string[]): void {
+        this.git(directory, 'add', '--all', '--force', '--', '.', ...exclusions.map(path => `:(top,literal,exclude)${ path }`));
+    }
+
+    private gitDirectoryOf(directory: string): string {
+        return join(this.repositories, `${ basename(directory) }.git`);
+    }
+
+    private environment(): NodeJS.ProcessEnv {
+        return gitEnvironment(basicsOf(this.host));
+    }
+
+    private git(directory: string, ...args: string[]): string {
+        return this.run('git', [ ...SETTINGS, '--git-dir', this.gitDirectoryOf(directory), '--work-tree', directory, ...args ], {
+            cwd: directory, env: this.environment(), maxBuffer: 64 * 1024 * 1024,
+        });
+    }
+}

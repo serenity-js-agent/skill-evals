@@ -15,7 +15,7 @@ import { gitEntryProblem } from './git.ts';
 import { type Api, APIS } from './outcome.ts';
 import { madeWrong, markersIn, referenceFilesOf } from './references.ts';
 import { type DirectoryDiff, type Entries, entryProblems, isDirectory, isFile, Rule, SKILL_FILE } from './rules.ts';
-import { isReservedVariable } from './runs.ts';
+import { isReservedVariable } from './run-environment.ts';
 import { parseJson, problemsIn, recordOf } from './schemas/problems.ts';
 import { gitEntriesUnder, WALK } from './tree.ts';
 import { isVariableName, projectPathProblem } from './working-copy-paths.ts';
@@ -198,6 +198,8 @@ export class Project {
                 }
                 return pathProblem(`directories.${ variable }`, path, 'directory');
             }),
+            // a run's diff leaves them out, so one that's the project itself, or leads out of it, would leave out everything, or nothing
+            ...(definition.ignored ?? []).flatMap((path, index) => pathProblem(`ignored[${ index }]`, path, 'path')),
         ];
     }
 

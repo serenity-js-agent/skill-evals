@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { ToolDirectories } from '../src/agent-tools.ts';
 import { adapterOf, ADAPTERS, AGENTS, credentialProblems, homeVariables, otherProblems, prepareAgentHomes, versionOf } from '../src/agents/index.ts';
 import { harnessSkillDirectories } from '../src/harness-skills.ts';
 import { parseCopilotStream, parseKiroStream } from '../src/streams.ts';
@@ -43,10 +44,12 @@ describe('the agents', () => {
         afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
         it("have every agent's home, keyed by its home variable, with its constant variables, whichever agent the run is of", () => {
-            const homes = prepareAgentHomes(join(directory, '3f9c2a1e'), join(directory, 'npm-cache'));
+            const homes = prepareAgentHomes(join(directory, '3f9c2a1e'), join(directory, 'npm-cache'), ToolDirectories.of([], '/home/user'), join(directory, 'tmp-3f9c2a1e'));
 
             expect(homes).toEqual({
                 HOME: join(directory, '3f9c2a1e', 'home'),
+                TMPDIR: join(directory, 'tmp-3f9c2a1e'),
+                TMPPREFIX: join(directory, 'tmp-3f9c2a1e', 'zsh'),
                 npm_config_cache: join(directory, 'npm-cache'),
                 ...Object.fromEntries(AGENTS.flatMap(agent => [
                     [ adapterOf(agent).homeVariable, join(directory, '3f9c2a1e', agent) ],
@@ -57,7 +60,7 @@ describe('the agents', () => {
         });
 
         it('are named, for the smoke run, by every variable they set, but HOME', () => {
-            expect(homeVariables()).toEqual([ 'KIRO_HOME', 'COPILOT_HOME', 'COPILOT_AUTO_UPDATE', 'npm_config_cache' ]);
+            expect(homeVariables()).toEqual([ 'KIRO_HOME', 'COPILOT_HOME', 'COPILOT_AUTO_UPDATE', 'npm_config_cache', 'TMPPREFIX' ]);
         });
     });
 

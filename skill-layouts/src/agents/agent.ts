@@ -1,7 +1,9 @@
 // What the harness needs to know about an agent to run it, and to read what it did: one adapter per agent, in a module
 // of its own, registered in index.ts.
+import type { ToolDirectories } from '../agent-tools.ts';
+import type { SandboxDenial } from '../sandbox-denials.ts';
 import type { SkillDirectories } from '../skill-directories.ts';
-import type { Trace } from '../streams.ts';
+import type { ShellCall, Trace } from '../streams.ts';
 
 /**
  * The hosts the agents' sandboxes let shell commands reach: the local API server, which stands in for the template's
@@ -22,8 +24,11 @@ export interface AgentAdapter<Id extends string = string> {
     readonly homeVariable: string;
     /** Constant variables every run gets for this agent, such as COPILOT_AUTO_UPDATE=false */
     readonly environment: Readonly<Record<string, string>>;
-    /** Writes the agent's settings, with its sandbox on, into its empty home */
-    prepareHome(home: string): void;
+    /**
+     * Writes the agent's settings into its empty home, with its sandbox on, letting its shell commands read `tools`,
+     * and write in `writable`, the run's own HOME, TMPDIR and npm's cache, as well as in the working copy
+     */
+    prepareHome(home: string, tools: ToolDirectories, writable: readonly string[]): void;
     /** The variables the agent authenticates with, without the user's login */
     readonly credentials: readonly string[];
     /** The agent's credential in the user's environment, the only one its runs get */
@@ -34,6 +39,16 @@ export interface AgentAdapter<Id extends string = string> {
     otherProblems(userHome: string): string[];
     /** What the agent did, from its event stream, with its reads of the files in `skills` as its skill reads */
     parseStream(stream: string, run: { timedOut: boolean, skills: SkillDirectories }): Trace;
+    /**
+     * What its sandbox refused its shell commands, by the lines of their output, in its event stream, once each, in
+     * order: a process that couldn't be started for want of permission, a path outside the run's working copy,
+     * `workingCopy`, as each of its spellings has it, that the command wasn't permitted, and what the agent's own
+     * stream marks as refused. Lines that don't parse are skipped, so a stream cut off at its last line still says
+     * what's in the rest.
+     */
+    sandboxDenials(stream: string, workingCopy: readonly string[]): SandboxDenial[];
+    /** The shell calls it made, run or not, in its event stream, in order, each with what it printed, skipping lines that don't parse */
+    shellCalls(stream: string): ShellCall[];
     /**
      * Where the agent finds skills, and how a user links their dependencies' skills for it with `npx skills`:
      * - reads: the project directories the agent reads skills from

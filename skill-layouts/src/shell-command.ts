@@ -453,6 +453,41 @@ export class ShellCommand {
     }
 
     /**
+     * The commands it runs, each by its name, a path's last part, its arguments, the files its redirections name, and
+     * all its words, the variable assignments and prefixes before its name included, as SimpleCommand reads them, in
+     * order, leaving out the empty ones between operators
+     */
+    commands(): Array<{ name: string, args: readonly string[], targets: readonly string[], words: readonly string[] }> {
+        const commands: Array<{ name: string, args: readonly string[], targets: readonly string[], words: readonly string[] }> = [];
+        let words: string[] = [];
+        let targets: string[] = [];
+        let redirected = false;
+        const endOfCommand = () => {
+            const command = SimpleCommand.of(words, []);
+            if (command.name !== undefined) {
+                commands.push({ name: command.name, args: command.args, targets, words });
+            }
+            words = [];
+            targets = [];
+        };
+        for (const token of this.tokens) {
+            if ('word' in token) {
+                (redirected ? targets : words).push(token.word);
+                redirected = false;
+            }
+            else if ('redirect' in token) {
+                redirected = true;
+            }
+            else {
+                endOfCommand();
+                redirected = false;
+            }
+        }
+        endOfCommand();
+        return commands;
+    }
+
+    /**
      * The files whose contents it prints, with `cat`, `head`, `tail`, `less`, `more`, `bat` or `sed -n`: every one a
      * reading command names, or reads from its standard input's redirection, `<`. A here-string's text, and the file of
      * an output redirection, `>`, `>>` or `&>`, aren't read.

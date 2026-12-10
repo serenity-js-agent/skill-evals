@@ -13,8 +13,9 @@
 // by hand, in the recorded events' shapes, and keeps what 1.0.114 doesn't send but its documentation does:
 // assistant.usage events, with their tokens. 1.0.114 names the model in model.call_start and
 // session.auto_mode_resolved instead, and reports no tokens.
+import { isSpawnFailure, pathsIn, SandboxDenial } from './sandbox-denials.ts';
 import { ShellCommand } from './shell-command.ts';
-import type { SkillDirectories } from './skill-directories.ts';
+import { escaped, type SkillDirectories } from './skill-directories.ts';
 
 export type ReadVia = 'read' | 'skill-tool' | 'shell';
 
@@ -230,6 +231,193 @@ export function parseKiroStream(stream: string, skills: SkillDirectories): Trace
         agentVersion: '',
         costUsd: undefined,
     };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the agents' sandboxes refused their shell commands
+
+/**
+ * Whether a line says the sandbox refused a path outside the run's working copy, `workingCopy`, as each of its
+ * spellings has it: "operation not permitted", in any case, and an absolute path outside it, as npm, git and node say
+ * it. A refusal inside the working copy, such as of a file the agent was to leave alone, is the run's own business
+ */
+const isDenialOutside = (line: string, workingCopy: readonly string[]) => /operation not permitted/i.test(line)
+    && pathsIn(withoutWorkingCopy(line, workingCopy)).length > 0;
+
+/**
+ * `line` with the paths in the working copy, as each of its spellings has it, put out of reach of pathsIn, so that a
+ * space in the working copy's path doesn't make the rest of a path in it look like another
+ */
+const withoutWorkingCopy = (line: string, workingCopy: readonly string[]) => [ ...workingCopy ]
+    .sort((one, other) => other.length - one.length)
+    .reduce((rest, directory) => rest.replaceAll(new RegExp(`${ escaped(directory.replace(/\/+$/, '')) }(?=$|[/\\s'"\`:,)])`, 'g'), 'WORKING-COPY'), line);
+
+/** Whether a line says the sandbox refused paths that are all in the working copy, naming at least one */
+const isDenialInside = (line: string, workingCopy: readonly string[]) => /operation not permitted/i.test(line)
+    && pathsIn(line).length > 0 && ! isDenialOutside(line, workingCopy);
+
+/**
+ * The refusals that keep nothing from running: zsh's of the lower priority it gives a background job, with nice(5),
+ * which the sandbox doesn't let it set, though the job starts all the same, and a kill, renice or ulimit of what the
+ * sandbox doesn't let a command change, such as the harness's own server, which the command after it doesn't need
+ */
+const HARMLESS = [
+    /\bnice\(5\) failed: operation not permitted/i,
+    /\bkill -?\d+ failed: operation not permitted/i,
+    /\bkill: \(?-?\d+\)?(?: -)?:? operation not permitted/i,
+    /\bsetpriority: operation not permitted/i,
+    /\bulimit: [^:]*: cannot modify limit: operation not permitted/i,
+];
+
+/**
+ * Whether a line says the sandbox refused something that isn't only the run's own business: "operation not permitted",
+ * in any case, whatever the order of the reason and what was refused, as zsh's `operation not permitted: /tmp/mock.js`
+ * and ls's `/Users/user/Library: Operation not permitted` have them, with a path or without, as zsh's of a
+ * here-document has it, but not one whose paths are all in the working copy, nor a harmless one
+ */
+const isRefusal = (line: string, workingCopy: readonly string[]) => /operation not permitted/i.test(line)
+    && ! isDenialInside(line, workingCopy) && ! HARMLESS.some(harmless => harmless.test(line));
+
+/** Whether a line is one of the sandbox's refusals that keep an agent from working, whatever its agent */
+const isDenial = (line: string, workingCopy: readonly string[]) => isSpawnFailure(line) || isRefusal(line, workingCopy);
+
+/** The events of a stream, skipping lines that don't parse, such as one cut off at the end */
+function parsedLines(stream: string): Record<string, unknown>[] {
+    return stream.split('\n').filter(line => line.trim().startsWith('{')).flatMap(line => {
+        try {
+            const event: unknown = JSON.parse(line);
+            return typeof event === 'object' && event !== null ? [ event as Record<string, unknown> ] : [];
+        }
+        catch {
+            return [];
+        }
+    });
+}
+
+/** Every string in `value`, at any depth */
+function stringsIn(value: unknown): string[] {
+    if (typeof value === 'string') {
+        return [ value ];
+    }
+    if (Array.isArray(value)) {
+        return value.flatMap(stringsIn);
+    }
+    return typeof value === 'object' && value !== null ? Object.values(value).flatMap(stringsIn) : [];
+}
+
+/** `line` without the terminal's escape sequences, control characters or direction marks, and trimmed */
+function cleaned(line: string): string {
+    return line
+        // a terminal's commands that are ended, such as a title or a link, then its colours and cursor moves, then
+        // any other escape, the start of a command that isn't ended included
+        .replaceAll(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+        .replaceAll(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replaceAll(/\u001b[@-_]?/g, '')
+        // control characters, the line and paragraph separators, the soft hyphen, the marks, embeddings, overrides and
+        // isolates that change the direction of text, the zero-width spaces and joiners, the invisible operators, the
+        // byte order mark and the tag characters
+        .replaceAll(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, '')
+        .trim();
+}
+
+/** The lines of `outputs`, cleaned, but empty ones */
+const cleanedLines = (outputs: string[]) => outputs.flatMap(output => output.split('\n')).map(cleaned).filter(line => line !== '');
+
+/** The lines of `outputs` that are refusals of the sandbox, once each, in order, whole, which SandboxDenial cuts short to say */
+function denialsIn(outputs: string[], workingCopy: readonly string[]): string[] {
+    return [ ...new Set(cleanedLines(outputs).filter(line => isDenial(line, workingCopy))) ];
+}
+
+/** `denials` once each, by their command and line, in order */
+const distinct = (denials: SandboxDenial[]) => [ ...new Map(denials.map(denial => [ `${ denial.command }\n${ denial.line }`, denial ])).values() ];
+
+/** Kiro's shell calls, its calls of kind "execute", each by its updates, in the order they started, skipping lines that don't parse */
+function kiroCallsOf(stream: string): Update[][] {
+    const calls = new Map<string, Update[]>();
+    for (const event of parsedLines(stream).filter(event => event.type === 'sessionUpdate')) {
+        const update = (((event.data ?? {}) as Update).update ?? {}) as Update;
+        if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+            calls.set(text(update.toolCallId), [ ...calls.get(text(update.toolCallId)) ?? [], update ]);
+        }
+    }
+    return [ ...calls.values() ].filter(updates => updates.some(update => update.kind === 'execute'));
+}
+
+/** The command of a Kiro shell call, as its last update with one has it */
+const kiroCommandOf = (updates: Update[]) => text(updates.map(update => ((update.rawInput ?? {}) as Record<string, unknown>).command).findLast(command => typeof command === 'string'));
+
+/** A shell call an agent made: its command, as it wrote it, and the lines it printed, cleaned */
+export interface ShellCall {
+    readonly command: string;
+    readonly output: readonly string[];
+}
+
+/** The shell calls Kiro made, run or not, in order */
+export function kiroShellCalls(stream: string): ShellCall[] {
+    return kiroCallsOf(stream)
+        .map(updates => ({ command: kiroCommandOf(updates), output: cleanedLines(updates.flatMap(update => stringsIn([ update.content, update.rawOutput ]))) }))
+        .filter(({ command }) => command !== '');
+}
+
+/** The shell calls Copilot made, run or not, in order */
+export function copilotShellCalls(stream: string): ShellCall[] {
+    const events = parsedLines(stream);
+    const data = (event: Record<string, unknown>) => (event.data ?? {}) as Record<string, unknown>;
+    const outputs = new Map(events
+        .filter(event => event.type === 'tool.execution_complete')
+        .map(event => [ text(data(event).toolCallId), cleanedLines(copilotOutputOf(data(event))) ]));
+    return events
+        .filter(event => event.type === 'tool.execution_start' && COPILOT_TOOLS.shell.includes(text(data(event).toolName)))
+        .map(event => ({ command: text(((data(event).arguments ?? {}) as Record<string, unknown>).command), output: outputs.get(text(data(event).toolCallId)) ?? [] }))
+        .filter(({ command }) => command !== '');
+}
+
+/** What a Copilot command printed, a result's text or its content, and its error, not the result's structuredContent, such as its shellId */
+function copilotOutputOf(completed: Record<string, unknown>): string[] {
+    const result = completed.result;
+    const printed = typeof result === 'string' ? [ result ] : [ ((result ?? {}) as Record<string, unknown>).content, ((result ?? {}) as Record<string, unknown>).detailedContent ];
+    return stringsIn([ ...printed, completed.error ]);
+}
+
+/** What Kiro's sandbox refused its shell commands, its calls of kind "execute", by what their content and raw output say */
+export function kiroSandboxDenials(stream: string, workingCopy: readonly string[]): SandboxDenial[] {
+    return distinct(kiroCallsOf(stream).flatMap(updates =>
+        denialsIn(updates.flatMap(update => stringsIn([ update.content, update.rawOutput ])), workingCopy).map(line => SandboxDenial.of(kiroCommandOf(updates), line))));
+}
+
+/**
+ * What Copilot's sandbox refused its shell commands, in the order of the commands: what their results and errors say,
+ * as for Kiro, and for each command whose telemetry's shell_error_category is "sandbox_denied", but whose output says
+ * nothing of the kind, what it said last, leaving out the notes Copilot adds in angle brackets, or else the command
+ * itself. A command whose every line that says an operation wasn't permitted names only paths in the working copy
+ * isn't one
+ */
+export function copilotSandboxDenials(stream: string, workingCopy: readonly string[]): SandboxDenial[] {
+    const events = parsedLines(stream);
+    const data = (event: Record<string, unknown>) => (event.data ?? {}) as Record<string, unknown>;
+    const commands = new Map(events
+        .filter(event => event.type === 'tool.execution_start' && COPILOT_TOOLS.shell.includes(text(data(event).toolName)))
+        .map(event => [ text(data(event).toolCallId), text(((data(event).arguments ?? {}) as Record<string, unknown>).command) ]));
+    const outputOf = (event: Record<string, unknown>) => copilotOutputOf(data(event));
+    const denials = events
+        .filter(event => event.type === 'tool.execution_complete' && commands.has(text(data(event).toolCallId)))
+        .flatMap(event => {
+            const command = commands.get(text(data(event).toolCallId))!;
+            const found = denialsIn(outputOf(event), workingCopy).map(line => SandboxDenial.of(command, line));
+            const properties = ((data(event).toolTelemetry ?? {}) as Record<string, unknown>).properties as Record<string, unknown> | undefined;
+            if (found.length > 0 || properties?.shell_error_category !== 'sandbox_denied') {
+                return found;
+            }
+            // refusals that are all in the working copy are the run's own business; otherwise, what the command said
+            // last, but Copilot's notes
+            const said = cleanedLines(outputOf(event)).filter(line => ! /^<.*>$/.test(line));
+            const refusals = said.filter(line => /operation not permitted/i.test(line));
+            if (refusals.length > 0 && refusals.every(line => isDenialInside(line, workingCopy))) {
+                return [];
+            }
+            return [ SandboxDenial.of(command, said.at(-1) ?? cleaned(`Copilot's sandbox denied ${ command }`)) ];
+        });
+    return distinct(denials);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

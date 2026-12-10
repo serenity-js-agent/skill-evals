@@ -103,14 +103,16 @@ export interface Finished {
 }
 
 // how long the command gets to stop after SIGTERM, before its process group is killed, and how long its output then
-// gets to close, before the harness stops waiting for it
+// gets to close, before the harness stops waiting for it; and how long the other output gets to close, when one can't
+// be saved
 const GRACE_MS = 10_000;
 
 /**
  * Runs a command with its output in files, and stops it when it runs out of time. The command starts a process group
- * of its own, so stopping it stops whatever it started too, such as the test runs and servers of an agent.
+ * of its own, so stopping it stops whatever it started too, such as the test runs and servers of an agent; and once
+ * it exits, whatever it left in its group is stopped too. A process that left the group, with setsid, isn't.
  */
-export function spawnWithTimeout(
+export async function spawnWithTimeout(
     command: string,
     args: string[],
     { cwd, env, stdout, stderr, timeoutMs, graceMs = GRACE_MS, openOutput = path => createWriteStream(path) }:
@@ -118,6 +120,7 @@ export function spawnWithTimeout(
 ): Promise<Finished> {
     const started = Date.now();
     const child = spawn(command, args, { cwd, env, detached: true, stdio: [ 'ignore', 'pipe', 'pipe' ] });
+    const sources = [ child.stdout, child.stderr ];
     const outputs = [ child.stdout.pipe(openOutput(stdout)), child.stderr.pipe(openOutput(stderr)) ];
 
     let timedOut = false;
@@ -132,39 +135,70 @@ export function spawnWithTimeout(
     let exitCode: number | undefined;
     let kill: NodeJS.Timeout | undefined;
     let abandon: NodeJS.Timeout | undefined;
+    // once the command has closed, there's nothing left to stop, or to wait for
+    let closedYet = false;
     // a process that left the group can keep the pipes open for ever, so in the end the harness closes them itself
     const stopWaiting = () => {
         child.stdout.destroy();
         child.stderr.destroy();
         outputs.forEach(output => output.end());
     };
+    // an output that can't be written loses what the command prints to it, so the command is stopped, rather than left
+    // to fill its pipe and wait there until its timeout. That output's pipe is let go of; the other's still drains into
+    // its file, for as long as `graceMs`, which is as long as a process that left the group may hold it open
+    outputs.forEach((output, index) => output.on('error', () => {
+        sources[index].destroy();
+        if (! closedYet) {
+            signalGroup('SIGKILL');
+            abandon ??= setTimeout(stopWaiting, graceMs);
+        }
+    }));
     const timeout = setTimeout(() => {
         timedOut = true;
         signalGroup('SIGTERM');
         kill = setTimeout(() => signalGroup('SIGKILL'), graceMs);
+        clearTimeout(abandon);
         abandon = setTimeout(stopWaiting, 2 * graceMs);
     }, timeoutMs);
 
     child.on('exit', code => {
         exitCode = code ?? 1;
         clearTimeout(timeout);
-        if (timedOut) {
-            // whatever the command started and left behind in its group
-            signalGroup('SIGKILL');
-            clearTimeout(kill);
-        }
+        clearTimeout(kill);
+        // whatever the command started and left behind in its group, in time or not, so nothing of an agent's goes on
+        // changing its working copy, or holding its output open, once the agent has exited
+        signalGroup('SIGKILL');
     });
+    // a command that can't start never exits, so nothing else stops its timer
+    let startError: Error | undefined;
     const closed = new Promise<number>((resolve, reject) => {
-        child.on('error', reject);
+        child.on('error', error => {
+            clearTimeout(timeout);
+            startError = error;
+        });
         child.on('close', code => {
+            closedYet = true;
             clearTimeout(abandon);
-            resolve(code ?? exitCode ?? 1);
+            if (startError) {
+                reject(startError);
+            }
+            else {
+                resolve(code ?? exitCode ?? 1);
+            }
         });
     });
 
-    // the output files are read afterwards, so they have to be complete, not just the command finished
-    return Promise.all([ closed, ...outputs.map(output => finished(output)) ])
-        .then(([ exitCode ]) => ({ exitCode, durationMs: Date.now() - started, timedOut }));
+    // the output files are read afterwards, so they have to be complete, not just the command finished, whichever way
+    // it went
+    const [ ran, ...written ] = await Promise.allSettled([ closed, ...outputs.map(output => finished(output)) ]);
+    if (ran.status === 'rejected') {
+        throw ran.reason;
+    }
+    const failed = written.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed !== undefined) {
+        throw failed.reason;
+    }
+    return { exitCode: ran.value, durationMs: Date.now() - started, timedOut };
 }
 
 /** A command that runs until it's stopped, such as the local API server. */

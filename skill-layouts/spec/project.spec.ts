@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { addedLinesOf, AGENT_SKILL_DIRECTORIES, copiesOf, installDependencies, problemsWithLinkedSkills, SKILLS_SYNC, withoutSkills, withTarballs } from '../src/project.ts';
+import { addedLinesOf, AGENT_SKILL_DIRECTORIES, copiesOf, installDependencies, problemsWithLinkedSkills, shippedSkillDirectories, SKILLS_SYNC, withoutSkills, withTarballs } from '../src/project.ts';
 
 describe('withTarballs', () => {
 
@@ -250,6 +250,27 @@ describe('installDependencies', () => {
     });
 });
 
+describe('shippedSkillDirectories', () => {
+
+    let clone: string;
+
+    beforeEach(() => {
+        clone = mkdtempSync(join(tmpdir(), 'skill-layouts-shipped-'));
+    });
+    afterEach(() => rmSync(clone, { recursive: true, force: true }));
+
+    it('are the skills/ directories of the packages that ship skills, in the clone, those it has', () => {
+        mkdirSync(join(clone, 'packages', 'core', 'skills', 'serenity-js-screenplay'), { recursive: true });
+        mkdirSync(join(clone, 'packages', 'rest', 'skills'), { recursive: true });
+
+        expect(shippedSkillDirectories(clone)).toEqual([ join(clone, 'packages', 'core', 'skills') ]);
+    });
+
+    it('are none for a clone without any', () => {
+        expect(shippedSkillDirectories(clone)).toEqual([]);
+    });
+});
+
 describe('withoutSkills', () => {
 
     let root: string;
@@ -274,6 +295,57 @@ describe('withoutSkills', () => {
         packed = { tarballs: { '@serenity-js/mocha': join(root, filename), '@serenity-js/assertions': join(root, assertionsTarball) }, commit: 'abc' };
     });
     afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+    it("gives npm none of the harness's credentials, the agents' included, but what a command line needs to work", () => {
+        // an npm first on PATH that records the environment it's given, then runs the real one
+        const bin = join(root, 'bin');
+        const recorded = join(root, 'npm.env');
+        mkdirSync(bin);
+        writeFileSync(join(bin, 'npm'), `#!/bin/sh\nenv > '${ recorded }'\nexec '${ execFileSync('which', [ 'npm' ], { encoding: 'utf8' }).trim() }' "$@"\n`, { mode: 0o755 });
+        const credentials = { KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1', GH_TOKEN: 'gho_1', NPM_TOKEN: 'npm-token', AWS_SECRET_ACCESS_KEY: 'aws-secret' };
+        const host = { ...process.env };
+        Object.assign(process.env, credentials, { PATH: `${ bin }:${ process.env.PATH }` });
+        try {
+            withoutSkills(packed, join(root, 'work'));
+        }
+        finally {
+            for (const name of Object.keys(credentials)) {
+                delete process.env[name];
+            }
+            Object.assign(process.env, host);
+        }
+
+        const names = readFileSync(recorded, 'utf8').split('\n').map(line => line.split('=')[0]);
+        expect(names).toEqual(expect.arrayContaining([ 'PATH', 'HOME' ]));
+        for (const name of Object.keys(credentials)) {
+            expect(names, name).not.toContain(name);
+        }
+    });
+
+    it('gives npm the proxies and certificate authorities the host names', () => {
+        const bin = join(root, 'bin');
+        const recorded = join(root, 'npm.env');
+        mkdirSync(bin);
+        writeFileSync(join(bin, 'npm'), `#!/bin/sh\nenv > '${ recorded }'\nexec '${ execFileSync('which', [ 'npm' ], { encoding: 'utf8' }).trim() }' "$@"\n`, { mode: 0o755 });
+        const network = {
+            HTTP_PROXY: 'http://proxy.example:3128', HTTPS_PROXY: 'http://proxy.example:3128', http_proxy: 'http://proxy.example:3128', https_proxy: 'http://proxy.example:3128',
+            NO_PROXY: 'registry.example', no_proxy: 'registry.example', NODE_EXTRA_CA_CERTS: join(root, 'ca.pem'), SSL_CERT_FILE: join(root, 'ca.pem'), SSL_CERT_DIR: root,
+        };
+        const host = { ...process.env };
+        Object.assign(process.env, network, { PATH: `${ bin }:${ process.env.PATH }` });
+        try {
+            withoutSkills(packed, join(root, 'work'));
+        }
+        finally {
+            for (const name of Object.keys(network)) {
+                delete process.env[name];
+            }
+            Object.assign(process.env, host);
+        }
+
+        const recordedNetwork = Object.fromEntries(readFileSync(recorded, 'utf8').split('\n').filter(line => line.includes('=')).map(line => [ line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1) ]).filter(([ name ]) => name in network));
+        expect(recordedNetwork).toEqual(network);
+    });
 
     it('repacks the packages that ship skills without their skills/', () => {
         expect(filesIn(withoutSkills(packed, join(root, 'work'))['@serenity-js/mocha'])).toEqual([ 'package/index.js', 'package/package.json' ]);

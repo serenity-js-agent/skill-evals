@@ -7,13 +7,19 @@ import { basename, dirname, join, relative, sep } from 'node:path';
 
 import { adapterOf, AGENTS } from './agents/index.ts';
 import { run as runToCompletion } from './child-processes.ts';
-import { Work } from './work.ts';
+import { basicsOf, networkOf } from './run-environment.ts';
+import { type ProjectName, Work } from './work.ts';
 
 /** The packages the template depends on, all packed from the same build, so the template uses one build of the framework. */
 export const PACKAGES = [ 'assertions', 'console-reporter', 'core', 'html-reporter', 'mocha', 'rest' ] as const;
 
 /** The packages that ship skills, which a project without skills gets repacked without them. */
 const PACKAGES_WITH_SKILLS = [ 'core', 'mocha' ] as const;
+
+/** The skills/ directories the packages that ship skills have in `clone`, a serenity-js clone, those it has */
+export function shippedSkillDirectories(clone: string): string[] {
+    return PACKAGES_WITH_SKILLS.map(pkg => join(clone, 'packages', pkg, 'skills')).filter(directory => existsSync(directory));
+}
 
 /** The skills CLI, pinned, so every project is linked the same way. */
 export const SKILLS_CLI = 'skills@1.8.1';
@@ -34,9 +40,14 @@ interface Manifest {
 
 const posix = (path: string) => path.split(sep).join('/');
 
+/**
+ * Runs one of the commands that prepare a project, such as npm, npx, git and tar, with the basics of the harness's
+ * environment and how it reaches the network, but none of the credentials it holds: npm runs the install scripts of
+ * the project's dependencies, and npx runs the skills CLI, so neither gets the agents' credentials, or any other the
+ * user has exported. They run as the user, though, with the user's HOME, so they can read the user's files.
+ */
 function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): string {
-    // the user's whole environment, credentials included: a known issue, in the README
-    return runToCompletion(command, args, { cwd, env: { ...process.env, ...env }, stdio: [ 'ignore', 'pipe', 'pipe' ] });
+    return runToCompletion(command, args, { cwd, env: { ...basicsOf(process.env), ...networkOf(process.env), ...env }, stdio: [ 'ignore', 'pipe', 'pipe' ] });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -276,11 +287,15 @@ export function installDependencies(project: string, savedLockfile: string, npm:
 }
 
 /**
- * A copy of the template, at its commit, with tarballs without skills installed, and `npx skills` run as a user runs
- * it, checked: one copy of `@serenity-js/core`, installed from its tarball, and no skill linked for either agent.
+ * A copy of the template, at its commit, named `name`, with the tarballs installed, and `npx skills` run as a user runs
+ * it, checked: one copy of `@serenity-js/core`, installed from its tarball, and for each agent the skills of
+ * `skillDirectories` linked, file for file, and none else; none for a project of tarballs without skills.
  */
-export function prepareProject(template: { directory: string, commit: string }, tarballs: Record<string, string>, out: string, savedLockfile: string): string {
-    const { project, templateArchive: archive } = new Work(out).project;
+export function prepareProject(
+    template: { directory: string, commit: string }, tarballs: Record<string, string>, out: string, savedLockfile: string,
+    { name, skillDirectories }: { name: ProjectName, skillDirectories: readonly string[] },
+): string {
+    const { project, templateArchive: archive } = new Work(out).project(name);
     rmSync(project, { recursive: true, force: true });
     mkdirSync(project, { recursive: true });
 
@@ -300,10 +315,10 @@ export function prepareProject(template: { directory: string, commit: string }, 
 
     const problems = [
         ...problemsWithCore(project),
-        ...problemsWithLinkedSkills(project, []),
+        ...problemsWithLinkedSkills(project, [ ...skillDirectories ]),
     ];
     if (problems.length > 0) {
-        throw new Error(`the project the references are checked in isn't set up as they need:\n${ problems.map(problem => `  ${ problem }`).join('\n') }`);
+        throw new Error(`the project ${ name } isn't set up as it needs to be:\n${ problems.map(problem => `  ${ problem }`).join('\n') }`);
     }
     return project;
 }

@@ -8,7 +8,7 @@ import type { z } from 'zod';
 import { type Filesystem, writeJsonTo } from '../filesystem.ts';
 import { parseJson, validated } from '../schemas/problems.ts';
 import { isSafeName } from '../working-copy-paths.ts';
-import { Conditions, Plan, type PlannedRun, RunRecord } from './schemas.ts';
+import { Conditions, Plan, type PlannedRun, RunRecord, ShellRecord } from './schemas.ts';
 import type { Summary } from './summary.ts';
 
 /** The files of one run, in `runs/<id>/` */
@@ -19,9 +19,10 @@ export interface ResultFiles {
     readonly agentLog: string;
     readonly diff: string;
     readonly reply: string;
-    readonly serverLog: string;
     readonly tscLog: string;
     readonly testLog: string;
+    /** The shell calls that ran the project's tests, and what the agent's sandbox refused its shell commands */
+    readonly shell: string;
 }
 
 export type ResultsFilesystem = Pick<Filesystem, 'readFile' | 'writeFile' | 'exists'>;
@@ -66,10 +67,15 @@ export class ResultsDirectory {
             agentLog: join(directory, 'agent.log'),
             diff: join(directory, 'diff.patch'),
             reply: join(directory, 'reply.md'),
-            serverLog: join(directory, 'server.jsonl'),
             tscLog: join(directory, 'tsc.log'),
             testLog: join(directory, 'test.log'),
+            shell: join(directory, 'shell.json'),
         };
+    }
+
+    /** The local API server's log, of every run */
+    get serverLog(): string {
+        return join(this.directory, 'server.jsonl');
     }
 
     hasResult(id: string): boolean {
@@ -89,6 +95,11 @@ export class ResultsDirectory {
 
     saveResult(record: RunRecord): void {
         writeJsonTo(this.filesystem, this.run(record.id).result, record);
+    }
+
+    /** The shell calls of a run that ran the project's tests, and what its sandbox refused, or undefined before it's saved */
+    shell(id: string): ShellRecord | undefined {
+        return this.read(join('runs', id, 'shell.json'), ShellRecord);
     }
 
     /** A run's diff or reply, or undefined where it has none */

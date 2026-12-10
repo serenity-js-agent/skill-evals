@@ -27,6 +27,28 @@ describe('ResultsDirectory', () => {
 
     const filesystem = () => new MemoryFilesystem();
 
+    it('reads back the shell commands of a run that ran the tests, and what its sandbox refused, as a run saves them, and refuses a malformed entry by its path', () => {
+        const files = filesystem();
+        const results = new ResultsDirectory('/out/b', files);
+        const denial = { command: 'cat > /tmp/mock.js', line: 'zsh:1: operation not permitted: /tmp/mock.js', keepsChecksFromRunning: false };
+        files.writeFile(results.run('aaaa0001').shell, json({ testCommands: [ 'npm test' ], testsSentTo: [ 'api.mathjs.org' ], sandboxDenials: [ denial ] }));
+
+        expect(results.shell('aaaa0001')).toEqual({ testCommands: [ 'npm test' ], testsSentTo: [ 'api.mathjs.org' ], sandboxDenials: [ denial ] });
+        expect(results.shell('aaaa0002')).toBeUndefined();
+
+        files.writeFile(results.run('aaaa0001').shell, json({ testCommands: [], testsSentTo: [], sandboxDenials: [ { ...denial, keepsChecksFromRunning: 'no' } ] }));
+        expect(() => results.shell('aaaa0001')).toThrow(/sandboxDenials\[0\]\.keepsChecksFromRunning/);
+
+        files.writeFile(results.run('aaaa0001').shell, json({ testCommands: [], testsSentTo: [], sandboxDenials: [ 'zsh:1: operation not permitted: /tmp/mock.js' ] }));
+        expect(() => results.shell('aaaa0001')).toThrow('sandboxDenials[0] is "zsh:1: operation not permitted: /tmp/mock.js", not an object');
+
+        files.writeFile(results.run('aaaa0001').shell, json({ sandboxDenials: [] }));
+        expect(() => results.shell('aaaa0001')).toThrow(/testCommands/);
+
+        files.writeFile(results.run('aaaa0001').shell, json({ testCommands: [], sandboxDenials: [] }));
+        expect(() => results.shell('aaaa0001')).toThrow(/testsSentTo/);
+    });
+
     it('has no plan or conditions before they are saved', () => {
         const results = new ResultsDirectory('/out/b', filesystem());
 
@@ -61,6 +83,7 @@ describe('ResultsDirectory', () => {
         expect(files.files.get('/out/b/summary.json')).toBe(json(summary));
         expect(files.files.get('/out/b/summary.md')).toBe(summary.toMarkdown());
         expect(results.lockfile('serenity-js-mocha-template')).toBe('/out/b/lockfiles/serenity-js-mocha-template/package-lock.json');
+        expect(results.serverLog).toBe('/out/b/server.jsonl');
         expect(results.run('aaaa0001')).toMatchObject({ directory: '/out/b/runs/aaaa0001', diff: '/out/b/runs/aaaa0001/diff.patch', reply: '/out/b/runs/aaaa0001/reply.md', stream: '/out/b/runs/aaaa0001/stream.jsonl' });
     });
 

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { adapterOf } from '../src/agents/index.ts';
 import { harnessSkillDirectories } from '../src/harness-skills.ts';
 import { parseCopilotStream, parseKiroStream } from '../src/streams.ts';
 
@@ -428,5 +429,313 @@ describe('streams', () => {
 
             expect(parseCopilotStream(stream, { skills }).reply).toBe('');
         });
+    });
+});
+
+describe("what an agent's sandbox refused its shell commands", () => {
+
+    // what mocha prints when node can't look a command up on PATH, as a sandbox that closes one of PATH's directories makes it
+    const mocha = 'Error: spawn EPERM\n    at ChildProcess.spawn (node:internal/child_process:420:11)\n    at spawn (node:child_process:753:9)';
+    // what npm printed in 89f7d87e, when Copilot's sandbox wouldn't let it read its own installation
+    const npm = /Error: Cannot read package config [^\\"]*operation not permitted\./.exec(fixture('copilot-cli.run-89f7d87e.jsonl'))![0];
+    const workingCopy = [ '/work/runs/89f7d87e', '/private/work/runs/89f7d87e' ];
+    const lines = (...events: object[]) => `${ events.map(event => JSON.stringify(event)).join('\n') }\n`;
+
+    describe('in a Kiro stream', () => {
+
+        const update = (update: object) => ({ type: 'sessionUpdate', data: { update } });
+        const call = (id: string, kind: string, title: string, rawInput: object, output: object) => [
+            update({ sessionUpdate: 'tool_call', toolCallId: id, kind, title, rawInput, status: 'pending' }),
+            update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed', ...output }),
+        ];
+        const denials = (stream: string) => adapterOf('kiro').sandboxDenials(stream, workingCopy).map(String);
+
+        it("are the processes its shell commands' output says couldn't be spawned, once each, in order, whether in their content or in their raw output", () => {
+            const stream = lines(
+                { type: 'runStarted', data: { payloadSchema: 'acp' } },
+                ...call('1', 'execute', 'Run Command', { command: 'npm test' }, { content: [ { type: 'content', content: { type: 'text', text: `> mocha\n\n${ mocha }` } } ] }),
+                ...call('2', 'execute', 'Run Command', { command: 'npx tsc' }, { rawOutput: { stdout: '', stderr: 'Error: spawn /bin/sh EACCES', exit_status: 1 } }),
+                ...call('3', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: `${ mocha }\n` }),
+                { type: 'runFinished' },
+            );
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM', 'Error: spawn /bin/sh EACCES' ]);
+        });
+
+        it("are the paths outside the working copy its shell commands were not permitted, however the command says so, and those whose place can't be told", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: [
+                npm,
+                "fatal: unable to access '/Users/user/.gitconfig': Operation not permitted",
+                "Error: EPERM: operation not permitted, open '/Users/user/Library/Caches/tool/index'",
+                'ls: /work/runs/89f7d87e/reports: Operation not permitted',
+                "Error: EPERM: operation not permitted, open '/private/work/runs/89f7d87e/notes.md'",
+                'rm: notes.md: Operation not permitted',
+            ].join('\n') }));
+
+            expect(denials(stream)).toEqual([
+                npm,
+                "fatal: unable to access '/Users/user/.gitconfig': Operation not permitted",
+                "Error: EPERM: operation not permitted, open '/Users/user/Library/Caches/tool/index'",
+                // a relative path, which may be outside the working copy
+                'rm: notes.md: Operation not permitted',
+            ]);
+        });
+
+        it('read a long line of words joined by dots, as minified code is, in time proportional to its length', () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'cat bundle.js' }, { rawOutput: `${ 'a.'.repeat(150_000) } operation not permitted` }));
+            const started = performance.now();
+
+            denials(stream);
+            expect(performance.now() - started).toBeLessThan(2_000);
+        });
+
+        it("count a refusal of a file's URL outside the working copy, as any other path", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: "Error: open 'file:///Users/user/.npmrc': operation not permitted" }));
+
+            expect(denials(stream)).toEqual([ "Error: open 'file:///Users/user/.npmrc': operation not permitted" ]);
+        });
+
+        it("are none of a refusal in the working copy that a URL follows, whose slashes aren't a path", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: "Error: EPERM: operation not permitted, open '/work/runs/89f7d87e/reports/index.html' (see https://docs.example.com/errors/eperm)" }));
+
+            expect(denials(stream)).toEqual([]);
+        });
+
+        it("are a refused connection, whose URL's slashes aren't a path in the working copy", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'curl http://127.0.0.1:4170/v4/' }, { rawOutput: 'curl: (7) Failed to connect to http://127.0.0.1:4170/v4/: Operation not permitted' }));
+
+            expect(denials(stream)).toEqual([ 'curl: (7) Failed to connect to http://127.0.0.1:4170/v4/: Operation not permitted' ]);
+        });
+
+        it("are each said with its shell call, and whether it kept the project's tests or type check from running, as in recorded runs", () => {
+            // b0b01c8b's zsh couldn't write a here-document in the call that type checks, and a background job's nice(5)
+            // was refused, though the job started; c967713b's agent wrote a mock server to /tmp, and its zsh couldn't
+            // start timeout, which was to run mocha
+            const said = (file: string, id: string) => adapterOf('kiro').sandboxDenials(fixture(file), [ `/work/runs/${ id }` ])
+                .map(denial => [ denial.command.split('\n')[0], denial.line, denial.keepsChecksFromRunning() ]);
+
+            expect(said('kiro-v3.run-b0b01c8b.jsonl', 'b0b01c8b')).toEqual([
+                [ "python3 - <<'EOF'", "zsh:1: can't create temp file for here document: operation not permitted", true ],
+            ]);
+            expect(said('kiro-v3.run-c967713b.jsonl', 'c967713b')).toEqual([
+                [ 'BASE_API_URL=http://api.mathjs.org/v4/ timeout 50 npx mocha 2>&1 | grep -v "trust settings" | tail -25', 'zsh:1: operation not permitted: timeout', false ],
+                [ "cat > /tmp/mock.js <<'E'", 'zsh:1: operation not permitted: /tmp/mock.js', false ],
+            ]);
+            expect(said('kiro-v3.run-364288ba.jsonl', '364288ba')).toEqual([]);
+        });
+
+        it('are none of the refusals that keep nothing from running, such as a kill, renice or ulimit of what the sandbox closes', () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'kill $(lsof -ti:4170); renice 10 $$; ulimit -n 99999; npm test' }, { rawOutput: [
+                'zsh:kill:1: kill 4170 failed: operation not permitted',
+                'bash: line 1: kill: (4170) - Operation not permitted',
+                'zsh:kill:1: kill -4170 failed: operation not permitted',
+                'bash: line 1: kill: (-4170) - Operation not permitted',
+                'renice: 93738: setpriority: Operation not permitted',
+                'bash: line 1: ulimit: open files: cannot modify limit: Operation not permitted',
+                '',
+                '  1 passing',
+            ].join('\n') }));
+
+            expect(denials(stream)).toEqual([]);
+        });
+
+        it("are the refusals whatever the order of their reason and path, and those that name no path, as zsh's of a process substitution", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'cat =(echo hi) && ls /Users/user/Library' }, { rawOutput: 'zsh:1: process substitution failed: operation not permitted\nls: /Users/user/Library: Operation not permitted' }));
+
+            expect(denials(stream)).toEqual([ 'zsh:1: process substitution failed: operation not permitted', 'ls: /Users/user/Library: Operation not permitted' ]);
+        });
+
+        it('are none of the refusals in a working copy whose path has a space in it', () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: [
+                "Error: EPERM: operation not permitted, open '/Users/user/My Runs/89f7d87e/notes.md'",
+                "Error: EPERM: operation not permitted, open '/Users/user/My Runs/89f7d87e-other/notes.md'",
+            ].join('\n') }));
+
+            expect(adapterOf('kiro').sandboxDenials(stream, [ '/Users/user/My Runs/89f7d87e' ]).map(String)).toEqual([
+                "Error: EPERM: operation not permitted, open '/Users/user/My Runs/89f7d87e-other/notes.md'",
+            ]);
+        });
+
+        it('are none of what a file the agent read, or the agent itself, says', () => {
+            const stream = lines(
+                { type: 'runStarted', data: { payloadSchema: 'acp' } },
+                ...call('1', 'read', 'Read File', { path: 'notes.md' }, { content: [ { type: 'content', content: { type: 'text', text: `${ mocha }\n${ npm }` } } ] }),
+                update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: mocha } }),
+                ...call('2', 'execute', 'Run Command', { command: 'npm test' }, { content: [ { type: 'content', content: { type: 'text', text: '1 passing' } } ] }),
+            );
+
+            expect(denials(stream)).toEqual([]);
+        });
+
+        it("are said without the terminal's control characters, and cut short when they're long, since they're the agent's output", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: `\u001b[31mError: spawn EPERM\u001b[0m\r\nError: spawn ${ 'x'.repeat(500) } EACCES` }));
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM', `Error: spawn ${ 'x'.repeat(186) }…` ]);
+        });
+
+        it("are said without a terminal's titles or the characters that change the direction of text", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: '\u001b]0;title\u0007Error: \u202espawn EPERM\u2069\nError: spawn \u001b]8;;https://example.com\u001b\\link\u001b]8;;\u001b\\ EACCES' }));
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM', 'Error: spawn link EACCES' ]);
+        });
+
+        it("keep what follows a terminal's command that isn't ended", () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: '\u001b]0;title Error: spawn EPERM' }));
+
+            expect(denials(stream)).toEqual([ '0;title Error: spawn EPERM' ]);
+        });
+
+        it('read a long line that mentions spawn, or operation not permitted, many times in time proportional to its length', () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'cat log.json' }, { rawOutput: `${ 'spawn '.repeat(100_000) }\n${ 'operation not permitted /x '.repeat(30_000) }\n${ 'ulimit: '.repeat(40_000) } operation not permitted` }));
+            const started = performance.now();
+
+            denials(stream);
+            expect(performance.now() - started).toBeLessThan(2_000);
+        });
+
+        it("are told for the tests' by the whole line, though they're said cut short", () => {
+            const long = `ls: cannot access '/Users/user/.cache/${ 'node_modules/'.repeat(15) }x': Operation not permitted`;
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npx tsc --noEmit' }, { rawOutput: long }));
+
+            const [ denial ] = adapterOf('kiro').sandboxDenials(stream, workingCopy);
+            expect(denial.keepsChecksFromRunning()).toBe(true);
+            expect(denial.line).toBe(`${ [ ...long ].slice(0, 199).join('') }…`);
+        });
+
+        it('cut a long line short between characters, not inside one', () => {
+            const stream = lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: `Error: spawn ${ '😀'.repeat(300) } EPERM` }));
+
+            expect(denials(stream)).toEqual([ `Error: spawn ${ '😀'.repeat(186) }…` ]);
+        });
+
+        it('are found in a stream whose last line was cut off', () => {
+            const stream = `${ lines(...call('1', 'execute', 'Run Command', { command: 'npm test' }, { rawOutput: mocha })) }{"type":"sessionUpd`;
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM' ]);
+        });
+    });
+
+    describe('in a Copilot stream', () => {
+
+        // as Copilot 1.0 records a shell command's end, with its sandbox's verdict in its telemetry
+        const call = (id: string, toolName: string, args: object, { content = '', category, success = true, error }: { content?: string, category?: string, success?: boolean, error?: object }) => [
+            { type: 'tool.execution_start', data: { toolCallId: id, toolName, arguments: args } },
+            { type: 'tool.execution_complete', data: {
+                toolCallId: id, success, sandboxed: true, ...error ? { error } : {},
+                result: { content, detailedContent: content, structuredContent: { shellId: id } },
+                toolTelemetry: { properties: { sandboxApplied: 'true', ...category ? { shell_error_category: category } : {} } },
+            } },
+        ];
+        const annotation = '<this failure may be caused by the active sandbox policy. Do not attempt workarounds. If you suspect the sandbox blocked this, ask the user to review their sandbox policy.>';
+        const denials = (stream: string) => adapterOf('copilot').sandboxDenials(stream, workingCopy).map(String);
+
+        it("are each said with its shell call, and whether it kept the project's tests or type check from running, as in a recorded run", () => {
+            // 89f7d87e's npm couldn't read its own package.json, in npm test and in npx eslint, as Copilot's telemetry says
+            expect(adapterOf('copilot').sandboxDenials(fixture('copilot-cli.run-89f7d87e.jsonl'), [ '/work/runs/89f7d87e' ])
+                .map(denial => [ denial.command, denial.line, denial.keepsChecksFromRunning() ])).toEqual([
+                [ 'npm test', npm, true ],
+                [ 'npx eslint --ext ts --config .eslintrc.js spec/math-js_api.spec.ts', npm, false ],
+            ]);
+            expect(adapterOf('copilot').sandboxDenials(fixture('copilot-cli.run-ab6d7150.jsonl'), [ '/work/runs/ab6d7150' ])).toEqual([]);
+        });
+
+        it("are what its shell commands' output says the sandbox refused, whether they succeeded or failed", () => {
+            const stream = lines(
+                { type: 'session.start', data: {} },
+                ...call('1', 'bash', { command: 'npm test' }, { content: mocha }),
+                ...call('2', 'bash', { command: 'npx tsc' }, { success: false, error: { message: 'Error: spawnSync /bin/sh EPERM' } }),
+                ...call('3', 'view', { path: 'notes.md' }, { content: `Error: spawn ls EACCES\n${ npm }` }),
+                { type: 'assistant.message', data: { content: mocha } },
+                { type: 'result' },
+            );
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM', 'Error: spawnSync /bin/sh EPERM' ]);
+        });
+
+        it("are the shell commands its sandbox denied, as Copilot's telemetry says, by what they said, or else by the command", () => {
+            const stream = lines(
+                { type: 'session.start', data: {} },
+                ...call('1', 'bash', { command: 'npm test' }, { content: `\n> greeter@1.0.0 test\n${ npm }\n<shellId: 1 completed with exit code 1>\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('2', 'bash', { command: 'git status --short' }, { content: `fatal: not a git repository\n<shellId: 2 completed with exit code 128>\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('3', 'bash', { command: 'make' }, { content: `<shellId: 3 completed with exit code 2>\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('4', 'bash', { command: 'npm run lint' }, { content: 'error  Strings must use singlequote', category: 'command_failed' }),
+                { type: 'result' },
+            );
+
+            expect(denials(stream)).toEqual([ npm, 'fatal: not a git repository', "Copilot's sandbox denied make" ]);
+        });
+
+        it("are none of the refusals in the working copy its sandbox denied, and in the order of the stream's commands", () => {
+            const stream = lines(
+                { type: 'session.start', data: {} },
+                ...call('1', 'bash', { command: 'rm notes.md' }, { content: `rm: /work/runs/89f7d87e/notes.md: Operation not permitted\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('2', 'bash', { command: 'make' }, { content: `<shellId: 2 completed with exit code 2>\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('3', 'bash', { command: 'npm test' }, { content: mocha }),
+                { type: 'result' },
+            );
+
+            expect(denials(stream)).toEqual([ "Copilot's sandbox denied make", 'Error: spawn EPERM' ]);
+        });
+
+        it('are named by what the command said last when its refusals name no path in the working copy, or some only', () => {
+            const stream = lines(
+                { type: 'session.start', data: {} },
+                ...call('1', 'bash', { command: 'cat ../../secret' }, { content: `cat: ../../secret: Operation not permitted\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('2', 'bash', { command: 'cp ~/.ssh/id .' }, { content: `cp: ~/.ssh/id: Operation not permitted\n${ annotation }`, category: 'sandbox_denied' }),
+                ...call('3', 'bash', { command: 'ls' }, { content: `ls: /work/runs/89f7d87e/a: Operation not permitted\nls: b: Operation not permitted\n${ annotation }`, category: 'sandbox_denied' }),
+                { type: 'result' },
+            );
+
+            expect(denials(stream)).toEqual([ 'cat: ../../secret: Operation not permitted', 'cp: ~/.ssh/id: Operation not permitted', 'ls: b: Operation not permitted' ]);
+        });
+
+        it('are found in a result that is only text', () => {
+            const stream = lines(
+                { type: 'tool.execution_start', data: { toolCallId: '1', toolName: 'bash', arguments: { command: 'npm test' } } },
+                { type: 'tool.execution_complete', data: { toolCallId: '1', success: false, result: mocha } },
+            );
+
+            expect(denials(stream)).toEqual([ 'Error: spawn EPERM' ]);
+        });
+
+        it('are what a recorded stream says its sandbox denied', () => {
+            expect(adapterOf('copilot').sandboxDenials(fixture('copilot-cli.smoke-e3c01675.jsonl'), [ '/home/user/skill-layouts-work/runs/e3c01675' ]).map(String))
+                .toEqual([ "fatal: unable to access '/home/user/.gitconfig': Operation not permitted" ]);
+        });
+    });
+});
+
+describe('the shell commands an agent ran', () => {
+
+    it("are every shell call of a Kiro stream, as its agent ran it, though it didn't complete", () => {
+        // 364288ba tried a here-document, which Kiro refused to run, as it couldn't parse it, and then ran the project's tests
+        expect(adapterOf('kiro').shellCalls(fixture('kiro-v3.run-364288ba.jsonl')).map(({ command }) => command.split('\n')[0])).toEqual([
+            "python3 - <<'E'",
+            'npm test 2>&1 | tail -30',
+        ]);
+    });
+
+    it("are each said with what it printed, as 7f0d7fcf's mocha said Kiro's network policy blocked api.mathjs.org", () => {
+        const calls = adapterOf('kiro').shellCalls(fixture('kiro-v3.run-7f0d7fcf.jsonl'));
+
+        expect(calls.map(({ command }) => command)).toEqual([
+            'npx tsc --noEmit -p . 2>&1 | grep -v "trust settings"; echo tsc=$?; timeout 50 npx cross-env BASE_API_URL=http://api.mathjs.org/v4/ mocha 2>&1 | grep -v "trust settings" | tail -20; git status --short',
+            'npx cross-env BASE_API_URL=http://api.mathjs.org/v4/ mocha 2>&1 | grep -v "trust settings" | tail -20; git status --short',
+        ]);
+        expect(calls[1].output.join('\n')).toContain('Received string: Blocked by Kiro sandbox network policy: api.mathjs.org');
+    });
+
+    it('are every shell call of a Copilot stream, as its agent ran it', () => {
+        // ab6d7150 linted and type checked, and stopped, without running the project's tests
+        expect(adapterOf('copilot').shellCalls(fixture('copilot-cli.run-ab6d7150.jsonl')).map(({ command }) => command)).toEqual([
+            'git status --short && cat package.json',
+            'npx eslint --config .eslintrc.js spec/math-js_api.spec.ts',
+            'npx tsc --noEmit',
+            'git diff --check && git diff -- spec/math-js_api.spec.ts',
+        ]);
+    });
+
+    it('are found in a stream whose last line was cut off', () => {
+        expect(adapterOf('copilot').shellCalls(`${ fixture('copilot-cli.run-ab6d7150.jsonl') }{"type":"tool.exec`)).toHaveLength(4);
     });
 });

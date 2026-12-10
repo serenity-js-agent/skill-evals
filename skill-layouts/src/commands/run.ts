@@ -1,0 +1,313 @@
+// run <specs>: runs the agents on the cases of a specs directory, each case by each agent, as many times as it's
+// repeated, in a random order, each in a working copy of its own, and saves what each run left: the agent's stream and
+// log, and the diff of what it changed. The project the runs start from has the skills the packages ship.
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+
+import type { CommandModule } from 'yargs';
+
+import { AgentRuns, type PerformedRun, type StartAgent } from '../agent-runs.ts';
+import type { ToolDirectories } from '../agent-tools.ts';
+import { adapterOf, type Agent, AGENTS, NOT_INSTALLED, prepareAgentHomes } from '../agents/index.ts';
+import type { ApiServerUrls, ServerRequest } from '../api-server.ts';
+import { CaseProjects } from '../case-references.ts';
+import { run } from '../child-processes.ts';
+import { type Config, evalRoot } from '../config.ts';
+import type { Filesystem } from '../filesystem.ts';
+import { Planner, type Randomness } from '../plan.ts';
+import { checkTemplateCommit, packPackages, prepareProject, shippedSkillDirectories } from '../project.ts';
+import { ResultsDirectory } from '../results/results-directory.ts';
+import { RunRepository } from '../run-repository.ts';
+import { preflightProblems } from '../runs.ts';
+import type { SandboxDenial } from '../sandbox-denials.ts';
+import { copyTree, fingerprintOf } from '../tree.ts';
+import { Work } from '../work.ts';
+import { WorkingCopyPaths } from '../working-copy-paths.ts';
+import { counted, templateOf, validSpecs } from './specs-directory.ts';
+import { notEmpty } from './usage.ts';
+
+export interface RunArguments {
+    /** The specs directory whose cases the agents run */
+    specs: string;
+    /** A compiled clone of serenity-js/serenity-js, whose packages the runs install */
+    serenityJs: string;
+    /** Where the results go */
+    out: string;
+    /** A clone of the template the specs' projects start from */
+    template: string;
+    /** Where the project and the runs' working copies and homes go, outside any repository */
+    work: string;
+    agents: Agent[];
+    /** How many times each agent runs each case */
+    repeats: number;
+    /** The cases to run, by name; every case of the specs directory when undefined */
+    cases: string[] | undefined;
+}
+
+/** What runCases is given: the configuration, the host it runs on, and what it runs and writes with */
+export interface RunCasesDependencies {
+    config: Config;
+    host: NodeJS.ProcessEnv;
+    /** The user's home directory, whose personal skills would reach Copilot's runs */
+    userHome: string;
+    /** The project the runs start from: the template at `template.commit`, with the packages and their skills installed */
+    prepare: (template: { directory: string, commit: string }, savedLockfile: string) => string;
+    /** Starts the local API server, logging to `log`, for as long as `use` takes, which can read the requests it logged */
+    withServer: <T>(log: string, use: (server: { urls: ApiServerUrls, requests(): ServerRequest[] }) => Promise<T>) => Promise<T>;
+    /** The tools the agents' shell commands run, as the host's PATH has them, such as node */
+    tools: ToolDirectories;
+    /** The TMPDIR of the run with ID `id`, its own, as runTemporaryDirectory has it */
+    temporaryDirectory: (id: string) => string;
+    /** Where the host's PATH has a command, such as an agent's CLI, or `undefined` */
+    locate: (command: string) => string | undefined;
+    startAgent: StartAgent;
+    /** What an agent's CLI says its version is, or `not installed` when it can't start, as versionOf in agents/ says */
+    versionOf: (agent: Agent) => string;
+    /** Refuses a port of the local API server that something else listens on */
+    checkPort: () => Promise<void>;
+    randomness: Randomness;
+    filesystem: Filesystem;
+    log: (message: string) => void;
+}
+
+/** Why a run couldn't be run, in a line: what a command it ran said went wrong, such as git's fatal error, or else the error's own first line */
+function whyOf(error: Error & { stderr?: unknown }): string {
+    const said = String(error.stderr ?? '').split('\n').find(line => /^(fatal|error):/.test(line));
+    return said ?? error.message.split('\n')[0];
+}
+
+/** The name the template's repository has, such as serenity-js-mocha-template, which its saved lockfile is kept under */
+const templateNameOf = (repository: string) => basename(repository.replace(/\/+$/, '')).replace(/\.git$/, '');
+
+/**
+ * Runs the agents on the cases of the specs directory, and saves each run's stream, log and diff in `args.out`. Before
+ * it prepares anything, it refuses specs that aren't valid, a case they don't have, an agent without its pinned model
+ * or its credential, or whose CLI isn't installed, Copilot while it would read the user's personal skills, results that
+ * already have runs, specs whose projects don't start from one template, and a port of the local API server that's in
+ * use.
+ */
+export async function runCases(args: RunArguments, dependencies: RunCasesDependencies): Promise<void> {
+    const { config, host, userHome, prepare, withServer, tools, temporaryDirectory, locate, startAgent, versionOf, checkPort, randomness, filesystem, log } = dependencies;
+
+    const specs = validSpecs(args.specs);
+    const names = [ ...specs.cases.keys() ];
+    const unknown = (args.cases ?? []).filter(name => ! specs.cases.has(name));
+    if (unknown.length > 0) {
+        throw new Error(`the specs directory has no case ${ unknown.join(', ') }: it has ${ names.join(', ') }`);
+    }
+    const problems = [
+        ...preflightProblems(args.agents, config, host, { home: userHome, sandboxProblems: () => [] }),
+        ...args.agents.filter(agent => versionOf(agent) === NOT_INSTALLED).map(agent => `${ adapterOf(agent).executable }, the CLI of ${ agent }, isn't installed, or doesn't start`),
+    ];
+    if (problems.length > 0) {
+        throw new Error(`nothing run: ${ problems.join('; ') }`);
+    }
+    const results = new ResultsDirectory(args.out, filesystem);
+    if (filesystem.exists(join(args.out, ResultsDirectory.planFile))) {
+        throw new Error(`${ args.out } has runs already: give another --out, or none, for a new one in target/`);
+    }
+
+    const { repository, commit } = templateOf(specs, 'run runs the cases in one');
+    await checkPort();
+    const prepared = prepare({ directory: args.template, commit }, results.lockfile(templateNameOf(repository)));
+    const plan = new Planner(randomness).plan({ cases: args.cases ?? names, agents: args.agents, repeats: args.repeats });
+    results.savePlan(plan);
+    log(`${ counted(plan.length, 'run') } planned, in ${ args.out }`);
+
+    const runs = new AgentRuns({
+        projects: new CaseProjects({ filesystem, paths: new WorkingCopyPaths(filesystem) }),
+        filesystem,
+        copyProject: copyTree,
+        repository: new RunRepository({ run, filesystem, host, repositories: new Work(args.work).repositories }),
+        prepareHomes: prepareAgentHomes,
+        temporaryDirectory,
+        tools,
+        locate,
+        startAgent,
+        work: new Work(args.work),
+        results,
+        models: config.models,
+        runTimeoutMinutes: config.runTimeoutMinutes,
+        host,
+        fingerprint: fingerprintOf,
+    });
+    // as the project is now, before any run, so a run whose copy of it isn't can be refused
+    const project = runs.prepared(prepared);
+    // a run that can't be run, such as an agent that won't start, or a working copy its agent left without a diff,
+    // stops only itself: the others are still run, and the runs that couldn't be are named once they've all been tried
+    const failed: Array<{ id: string, why: string }> = [];
+    // a run that couldn't run the project's tests is still saved, but named, and run fails, once they've all been tried,
+    // so that its results don't pass for what the agent can do; a run whose sandbox refused only other commands is
+    // named, as its results save them, for its scoring
+    const untested: Array<{ id: string, what: string, problems: string[] }> = [];
+    const refused: Array<{ id: string, what: string, denials: readonly SandboxDenial[] }> = [];
+    // a run whose agent chose not to run the project's tests, which isn't its environment's doing, as its results say
+    const notTested: Array<{ id: string, what: string }> = [];
+    // a run whose agent sent its tests to another host than the local API server, which its sandbox blocked, as it should
+    const sentElsewhere: Array<{ id: string, what: string, hosts: readonly string[] }> = [];
+    const agentRequests = (server: { requests(): ServerRequest[] }) => server.requests().filter(request => ! request.probe).length;
+    await withServer(results.serverLog, async server => {
+        for (const planned of plan) {
+            const found = specs.cases.get(planned.case)!;
+            const what = `${ planned.agent } on ${ planned.case }`;
+            const ran = `${ planned.order }/${ plan.length } ${ planned.id }: ${ what }`;
+            try {
+                const before = agentRequests(server);
+                const performed = await runs.perform(planned, found, specs.projects.get(found.definition.project)!, project, server.urls);
+                const problems = untestedBecause(performed, found.definition.apis.length > 0 ? agentRequests(server) - before : undefined);
+                const others = performed.sandboxDenials.filter(denial => ! denial.keepsChecksFromRunning());
+                if (problems.length > 0) {
+                    untested.push({ id: planned.id, what, problems });
+                }
+                if (others.length > 0) {
+                    refused.push({ id: planned.id, what, denials: others });
+                }
+                const tested = performed.testCommands.length > 0;
+                if (! tested) {
+                    notTested.push({ id: planned.id, what });
+                }
+                const elsewhere = performed.testsSentTo;
+                if (elsewhere.length > 0) {
+                    sentElsewhere.push({ id: planned.id, what, hosts: elsewhere });
+                }
+                log(`${ ran }, exit ${ performed.exitCode }${ performed.timedOut ? ', timed out' : '' }, ${ Math.round(performed.durationMs / 1000) } s${
+                    problems.length > 0 ? `, but ${ problems.join(', and ') }` : '' }${ tested ? '' : ", and it didn't run the project's tests" }${
+                    elsewhere.length > 0 ? `, and it sent its tests to ${ elsewhere.join(', ') }, which its sandbox blocked` : '' }${
+                    others.length > 0 ? `, and its sandbox refused other commands: ${ said(others) }` : '' }`);
+            }
+            catch (error) {
+                const why = whyOf(error as Error & { stderr?: unknown });
+                failed.push({ id: planned.id, why });
+                log(`${ ran }, couldn't be run: ${ why }`);
+            }
+        }
+    });
+    if (notTested.length > 0) {
+        const one = notTested.length === 1;
+        log(`${ notTested.length } of ${ counted(plan.length, 'run') } didn't run the project's tests, as ${ one ? 'its' : 'their' } results say: ${
+            notTested.map(({ id, what }) => `${ id } (${ what })`).join(', ') }`);
+    }
+    if (sentElsewhere.length > 0) {
+        const one = sentElsewhere.length === 1;
+        log(`${ sentElsewhere.length } of ${ counted(plan.length, 'run') } sent ${ one ? 'its' : 'their' } tests to another host than the local API server, which the sandbox blocked, as ${ one ? 'its' : 'their' } results say: ${
+            sentElsewhere.map(({ id, what, hosts }) => `${ id } (${ what }: ${ hosts.join(', ') })`).join(', ') }`);
+    }
+    if (refused.length > 0) {
+        const one = refused.length === 1;
+        log(`${ refused.length } of ${ counted(plan.length, 'run') } ${ one ? 'was' : 'were' } refused commands other than the project's tests and type check, as ${ one ? 'its' : 'their' } results say: ${
+            refused.map(({ id, what, denials }) => `${ id } (${ what }: ${ said(denials) })`).join(', ') }`);
+    }
+    const reports = [
+        ...failed.length === 0 ? [] : [ `${ failed.length } of ${ counted(plan.length, 'run') } couldn't be run: ${ failed.map(({ id, why }) => `${ id } (${ why })`).join(', ') }` ],
+        ...untested.length === 0 ? [] : [ `${ untested.length } of ${ counted(plan.length, 'run') } couldn't run the project's tests, so their results don't show what the agents can do: ${
+            untested.map(({ id, what, problems }) => `${ id } (${ what }: ${ problems.join('; ') })`).join(', ') }` ],
+    ];
+    if (reports.length > 0) {
+        throw new Error(reports.join('; '));
+    }
+}
+
+/** How many of what a run's sandbox refused its shell commands the harness names */
+const SAID_DENIALS = 3;
+
+/** The first SAID_DENIALS of `denials`, by their lines, and how many more there were */
+const said = (denials: readonly SandboxDenial[]) => `${ denials.slice(0, SAID_DENIALS).join(' | ') }${ denials.length > SAID_DENIALS ? `, and ${ denials.length - SAID_DENIALS } more` : '' }`;
+
+/**
+ * Why a run couldn't run the project's tests, which its results wouldn't show: it ran them, but none of them made any
+ * of the `requests` of the local API server a case that names an API expects of them, so its environment kept them
+ * from reaching it, and its sandbox refused its tests or type check, such as a read of node's installation. A run
+ * whose agent didn't run the tests isn't one: it's the agent's choice. Nor is one whose agent sent its tests to another
+ * host, which the sandbox blocked, as it should. `requests` is undefined for a case that names no
+ * API.
+ */
+function untestedBecause(performed: PerformedRun, requests: number | undefined): string[] {
+    const checks = performed.sandboxDenials.filter(denial => denial.keepsChecksFromRunning());
+    return [
+        ...requests === 0 && performed.testCommands.length > 0 && performed.testsSentTo.length === 0 ? [ "it ran, or tried to run, the project's tests, and they made no request of the local API server" ] : [],
+        ...checks.length === 0 ? [] : [ `its sandbox refused the project's tests or type check: ${ said(checks) }` ],
+    ];
+}
+
+/**
+ * The TMPDIR of the run with ID `id`, in the system's temporary directory, `system`, rather than in --work, whose path
+ * is long enough that a socket's in it would be longer than the 104 bytes macOS allows
+ */
+export function runTemporaryDirectory(system: string, id: string): string {
+    return join(system, `skill-layouts-${ id }`);
+}
+
+/** The project with the skills: the packages packed from the clone, installed into a copy of the template, and their skills linked */
+export function preparedWithSkills(args: Pick<RunArguments, 'serenityJs' | 'work'>, log: (message: string) => void) {
+    return (template: { directory: string, commit: string }, savedLockfile: string): string => {
+        checkTemplateCommit(template.directory, template.commit);
+        log(`packing the packages in ${ args.serenityJs }`);
+        const packed = packPackages(args.serenityJs, args.work);
+        log(`installing the packages, with their skills, into a copy of ${ template.directory }, at ${ template.commit }`);
+        return prepareProject(template, packed.tarballs, args.work, savedLockfile, { name: 'with-skills', skillDirectories: shippedSkillDirectories(args.serenityJs) });
+    };
+}
+
+interface Options {
+    'specs': string;
+    'serenity-js': string;
+    'out'?: string;
+    'template'?: string;
+    'work'?: string;
+    'agents': string;
+    'repeats': number;
+    'cases'?: string;
+}
+
+/** A list of names, given as a,b,c */
+const listOf = (value: string) => value.split(',').map(item => item.trim()).filter(Boolean);
+
+/**
+ * The run command, which resolves the directories it's given against `cwd`, and gives them to `handler`. Without
+ * --out, the results go in skill-layouts/target/<when>/, named by `now`.
+ */
+export function runCommand(cwd: string, now: () => Date, handler: (args: RunArguments) => Promise<void>): CommandModule<object, Options> {
+    return {
+        command: 'run <specs>',
+        describe: "Runs the agents on the specs directory's cases, and saves each run's stream, log and diff",
+        builder: yargs => yargs
+            .positional('specs', { type: 'string', demandOption: true, describe: 'The specs directory' })
+            .option('serenity-js', { type: 'string', demandOption: true, requiresArg: true, describe: 'A compiled clone of serenity-js/serenity-js, whose packages the runs install' })
+            .option('agents', { type: 'string', default: AGENTS.join(','), requiresArg: true, describe: `The agents to run, of ${ AGENTS.join(', ') }` })
+            .option('repeats', { type: 'number', default: 1, requiresArg: true, describe: 'How many times each agent runs each case' })
+            .option('cases', { type: 'string', requiresArg: true, describe: 'The cases to run, by name, as a,b; by default, every case' })
+            .option('out', { type: 'string', requiresArg: true, describe: 'Where the results go; by default, skill-layouts/target/<date and time>' })
+            .option('template', { type: 'string', requiresArg: true, describe: 'A clone of the template the projects start from; by default, serenity-js-mocha-template next to the serenity-js clone' })
+            .option('work', { type: 'string', requiresArg: true, describe: "Where the project and the runs' working copies and homes go; by default, a directory of its own in the system's temporary directory" })
+            .check(notEmpty('specs', 'serenity-js', 'out', 'template', 'work'))
+            .check(argv => {
+                const unknown = listOf(argv.agents).filter(agent => ! (AGENTS as readonly string[]).includes(agent));
+                if (unknown.length > 0 || listOf(argv.agents).length === 0) {
+                    throw new Error(`--agents names ${ unknown.join(', ') || 'none' }, not of ${ AGENTS.join(', ') }`);
+                }
+                if (argv.cases !== undefined && listOf(argv.cases).length === 0) {
+                    throw new Error('--cases names none: give it the cases to run, as a,b');
+                }
+                if (! Number.isInteger(argv.repeats) || argv.repeats < 1) {
+                    throw new Error(`--repeats is ${ argv.repeats }, not a whole number, 1 or more`);
+                }
+                return true;
+            }),
+        handler: argv => {
+            const serenityJs = resolve(cwd, argv['serenity-js']);
+            const when = now().toISOString().replace(/[:.]/g, '-');
+            return handler({
+                specs: resolve(cwd, argv.specs),
+                serenityJs,
+                out: resolve(cwd, argv.out ?? join(evalRoot, 'target', when)),
+                template: resolve(cwd, argv.template ?? join(dirname(serenityJs), 'serenity-js-mocha-template')),
+                // a directory of its own, so that another run, or check-references, doesn't replace the tarballs and
+                // the project its runs start from
+                work: resolve(cwd, argv.work ?? join(tmpdir(), 'skill-layouts', `run-${ when }`)),
+                agents: [ ...new Set(listOf(argv.agents)) ] as Agent[],
+                repeats: argv.repeats,
+                cases: argv.cases === undefined ? undefined : [ ...new Set(listOf(argv.cases)) ],
+            });
+        },
+    };
+}

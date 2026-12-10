@@ -4,10 +4,10 @@ What do coding agents do with the skills Serenity/JS packages ship? This harness
 cases, each a request an agent gets in a project, and rules, each a convention the skills teach, with pattern rules
 that check it in an agent's code.
 
-Today it checks a specs directory, and the reference solutions of its cases. The command that runs Kiro CLI and GitHub
-Copilot CLI on the cases, with and without the skills, and scores what they did, is to come next. Its parts are here
-already: the agents' adapters and their streams' parsers, the checks' sandbox, the local API server, the scoring of
-correctness, of the skill files an agent read and of the pattern rules, and the results format.
+Today it checks a specs directory and the reference solutions of its cases, and runs Kiro CLI and GitHub Copilot CLI
+on the cases, with the skills the packages ship, saving what each run left. Scoring the runs, and running them without
+the skills too, is to come next. The scoring's parts are here already: the checks' sandbox, the streams' parsers, the
+scoring of correctness, of the skill files an agent read and of the pattern rules, and the results format.
 
 The harness started as an evaluation of how a package should split its skills, which chose one skill per package for
 `@serenity-js/core`, in [serenity-js/serenity-js#3628](https://github.com/serenity-js/serenity-js/pull/3628).
@@ -20,11 +20,15 @@ The harness started as an evaluation of how a package should split its skills, w
   it from your own terminal: `sandbox-exec` can't start inside another sandbox, such as the one a coding agent runs its
   shell commands in, so it refuses to run the checks there. Elsewhere, and inside another sandbox, it only runs them
   given `--unsandboxed`
-- **A compiled clone of [serenity-js](https://github.com/serenity-js/serenity-js)**, for `check-references`, whose
-  packages it packs
+- **A compiled clone of [serenity-js](https://github.com/serenity-js/serenity-js)**, for `check-references` and
+  `run`, whose packages they pack
 - **A clone of [serenity-js-mocha-template](https://github.com/serenity-js/serenity-js-mocha-template)**, for
-  `check-references`, with the commit the specs' projects pin. By default, the harness looks for it next to the
-  serenity-js clone
+  `check-references` and `run`, with the commit the specs' projects pin. By default, the harness looks for it next to
+  the serenity-js clone
+- **For `run`, the agents' CLIs, `kiro-cli` and `copilot`, on `PATH`, and their credentials:** `KIRO_API_KEY` for
+  Kiro, and `COPILOT_GITHUB_TOKEN`, a token that can use Copilot, for Copilot. Each run has homes of its own, without
+  your login, and gets only its own agent's credential. `run` refuses to start without them, and while Copilot would
+  read personal skills of yours, in `~/.agents/skills`
 
 ## Running it
 
@@ -33,6 +37,7 @@ From the repository's root:
 ```bash
 pnpm run eval:skill-layouts validate ~/Projects/my-specs
 pnpm run eval:skill-layouts check-references ~/Projects/my-specs --serenity-js ~/Projects/serenity-js --out ~/skill-layouts
+pnpm run eval:skill-layouts run ~/Projects/my-specs --serenity-js ~/Projects/serenity-js
 ```
 
 - `validate <specs>` checks a specs directory, and takes nothing else: see
@@ -40,11 +45,14 @@ pnpm run eval:skill-layouts check-references ~/Projects/my-specs --serenity-js ~
 - `check-references <specs>` checks its cases' reference solutions: see
   [Checking the references](#checking-the-references). It needs `--serenity-js` and `--out`, where its logs go, and
   takes `--template`, `--work` and `--unsandboxed`
+- `run <specs>` runs the agents on its cases: see [Running the agents](#running-the-agents). It needs
+  `--serenity-js`, and takes `--agents`, `--repeats`, `--cases`, `--out`, `--template` and `--work`
 - `--unsandboxed` runs `tsc` and `npm test` without a sandbox where `sandbox-exec` isn't available: on another
   system than macOS, or inside another sandbox. They then run with your user's access to your files and the network.
   Where `sandbox-exec` can start, the checks run under it, with or without `--unsandboxed`
-- `--work` is where the tarballs, the project and the working copies go. By default, a directory in the system's
-  temporary directory, outside any repository
+- `--work` is where the tarballs, the projects, and the working copies and homes of the checks and the runs go. By
+  default, a directory in the system's temporary directory, outside any repository; for `run`, one of its own, named
+  by when it started, so that another command doesn't replace what its runs start from
 
 `config.json` pins each agent's model, sets the port of the local API server, `apiServer.port`, and the runs' and the
 checks' timeouts.
@@ -61,14 +69,14 @@ when there's any. A specs directory holds:
 - `cases/<case>/`: `prompt.md`, the request; `case.json`, with its `kind`, its `project`, the `rules` it exercises, the
   `skills` files an agent has to read, as `<package>/<skill>/<path>`, and the `apis` its scenarios call; and
   `expected/`, its reference solution, with at most one `// wrong:` marker
-- `projects/<project>/`: `project.json`, with the `template`'s repository and commit, and optionally the
-  `replacements`, `directories` and `ignored` paths; and optionally `fixture/`, which is copied over the template.
-  The harness writes the replacements' files and empties the directories itself, outside the checks' sandbox, so each
-  must be a relative path inside the project, and not the project itself. The checks get each directory, by its
-  environment variable, in the working copy, and no others; the command that runs the agents is to give them the same. A directory's environment variable
-  can't be one the checks, their sandbox or the agents rely on: `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`,
-  `SHELL`, `LC_*`, `NO_PROXY`, `no_proxy`, `npm_config_*` in any case, the agents' homes and settings,
-  such as `KIRO_HOME` and `COPILOT_AUTO_UPDATE`, or their credentials, such as `KIRO_API_KEY`
+- `projects/<project>/`: `project.json`, with the `template`'s repository and commit, and optionally the `replacements`,
+  `directories` and `ignored` paths; and optionally `fixture/`, which is copied over the template. The harness writes
+  the replacements' files and empties the directories itself, outside the checks' sandbox, so each must be a relative
+  path inside the project, and not the project itself. The checks and the agents get each directory, by its environment
+  variable, in the working copy, and no others. A directory's environment variable can't be one the checks, their
+  sandbox or the agents rely on: `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `LC_*`, `NO_PROXY`,
+  `no_proxy`, `npm_config_*` in any case, the agents' homes and settings, such as `KIRO_HOME` and `COPILOT_AUTO_UPDATE`,
+  or their credentials, such as `KIRO_API_KEY`
 - `rules/<rule>/`: `README.md`, whose frontmatter has the rule's `title`, its `source`, as
   `<package>/<skill>/<path>#<section>`, and optionally `followsTheProject`; and its examples. A pattern rule also has
   `rule.yml`, an ast-grep rule that finds violations, and `applies.yml`, one that finds the code the rule applies to.
@@ -76,14 +84,14 @@ when there's any. A specs directory holds:
   `rule.yml` and `applies.yml` but not the other
 
 A specs directory may not contain a symbolic link under `cases/`, `projects/` or `rules/`, hidden ones included: the
-harness reads and copies those trees, and writes over them, outside the checks' sandbox, so `validate` refuses any
-link in one, naming its path. Nor may it contain a `.git`, a directory or a file, in any case, anywhere under
-`cases/`, `projects/` or `rules/`: git would take it for a repository's, and run the commands its configuration names,
-such as a diff driver's. `validate` and `check-references` refuse one, naming its path, before they read anything
-else, and the harness's walks over those trees refuse one rather than read it as files. A `.git` beside them, where a
-specs directory that's a clone of its own has it, is fine. These checks catch a link or a clone left in a specs directory by mistake:
-the walks don't see a name with a line break in it, nor anything under one. The git that diffs a rule's examples is given no
-repository, and neither the configuration nor the `GIT_*` variables of whoever runs the harness.
+harness reads and copies those trees, and writes over them, outside the checks' sandbox, so `validate` refuses any link
+in one, naming its path. Nor may it contain a `.git`, a directory or a file, in any case, anywhere under `cases/`,
+`projects/` or `rules/`: git would take it for a repository's, and run the commands its configuration names, such as a
+diff driver's. `validate` and `check-references` refuse one, naming its path, before they read anything else, and the
+harness's walks over those trees refuse one rather than read it as files. A `.git` beside them, where a specs directory
+that's a clone of its own has it, is fine. These checks catch a link or a clone left in a specs directory by mistake:
+the walks don't see a name with a line break in it, nor anything under one. The git that diffs a rule's examples is
+given no repository, and neither the configuration nor the `GIT_*` variables of whoever runs the harness.
 
 A pattern rule's verdict depends only on the lines a change added: fail when a violation is on one, pass otherwise
 when code the rule applies to is, and n/a otherwise. Without `applies.yml`, a rule could fail, but never pass, which
@@ -138,10 +146,115 @@ Its logs go in `<out>/check-references/cases/<case>/`, the lockfile npm generate
 project in `<out>/check-references/package-lock.json`, which a check with the same `--out` installs again, and its
 working copies in `<work>/references/<case>/`.
 
+## Running the agents
+
+```bash
+pnpm run eval:skill-layouts run ~/Projects/my-specs --serenity-js ~/Projects/serenity-js --agents kiro --repeats 3
+```
+
+`run` runs each case by each agent, `--repeats` times, once by default, in a random order, so that whatever changes over
+the evaluation, such as the models' load, falls on every agent and case alike. `--agents` takes `kiro`, `copilot` or
+both, and `--cases` the cases to run, by name; by default, every case. It refuses specs that don't pass `validate`, or
+whose projects start from more than one template, a case they don't have, an agent that can't start, a port of the local
+API server that's in use, and an `--out` that has runs already, before it prepares anything.
+
+It packs the packages, installs them into a copy of the template at the projects' commit, and links their skills with
+`npx skills`, as a user would. It installs them, and runs `npx skills`, with the basics of your environment and your
+proxies and certificate authorities, a proxy's URL with any password it holds, but none of your environment's
+credentials, the agents' included, nor its `npm_config_*` settings, in any case: npm reads yours from `~/.npmrc`. It
+takes a fingerprint of the project then.
+
+Each run is refused unless the project still has that fingerprint, since an earlier run's agent may have changed it.
+Once one has, every later run is refused, and the error names each. Otherwise the run gets a copy of the project, with
+its modes, refused unless it has that fingerprint too, with its case's project laid over it, as `check-references` lays
+it, in `<work>/runs/<id>/`, and homes of its own, in `<work>/homes/<id>/`, with a `TMPDIR` of its own,
+`skill-layouts-<id>` in the system's temporary directory, whose path is short enough for a socket's, which macOS limits
+to 104 bytes, and which is removed once the agent is done. Its `TMPPREFIX` is `<TMPDIR>/zsh`: zsh names the files of its
+here-documents and `=(…)` process substitutions with the prefix `TMPPREFIX`, `/tmp/zsh` unless it's set, so they're
+`<TMPDIR>/zsh…`, in a directory that's there. bash, sh, dash and ksh don't need either for a here-document, and tcsh
+writes its in `TMPDIR`. The copy is committed twice: in a repository of its own, in it, as a user's project has, which
+the agent may use as it likes, and in the harness's, outside it, in `<work>/repositories/`. An agent's sandbox may let
+it write there, as Copilot's defaults may, and as Kiro's did while each run's `TMPDIR` was the system's, which holds the
+default `<work>`, so the harness refuses the run's diff when its repository changed during the run, as it does when the
+agent left a repository of its own in the working copy, which would hide its files, and refuses to start a run whose
+working copy has a `.git` already. The agent starts there with the case's prompt, the model `config.json` pins, and the
+environment the checks get too: the project's `directories`, each in the working copy. When it's done, or its time is
+up, the run saves the agent's stream and log, and `diff.patch`: what changed since the harness's commit, what the agent
+committed itself included, and none of what the harness installed or the project's code and tests write. The harness's
+git reads none of the agent's `.git`, `.gitignore` or `.gitattributes`. When the agent exits, whatever it left in its
+process group is stopped. A run that can't be run, such as an agent that won't start, doesn't stop the others; `run`
+names the runs that couldn't be run once it has tried them all.
+
+The agents' shell commands need the tools the project's scripts run, such as `node` for `npm test` and `tsc`, which are
+often in your home directory, as nvm installs them. `run` finds `node`, `npm` and `npx` on your `PATH`, and takes the
+directories on `PATH` they're in, and the `bin` and `lib/node_modules` of the installation they resolve to, such as
+`~/.nvm/versions/node/v24.11.0/bin` for its `bin/node`, and npm's own directory for `npm` and `npx`. A command that
+resolves to anything else, such as a version manager's shim, adds only the directory its executable is in. Kiro's
+sandbox runs with `fsMode` set to `"block"`, which closes your home directory to shell commands, so the run's Kiro
+settings allow reads of those directories, and writes only in the run's own `HOME`, `TMPDIR` and npm's cache, besides
+the working copy, each as it's spelled and as it resolves, so `/tmp` stays closed to Kiro's shell commands. Copilot's
+sandbox lets them read the directories on your `PATH`, by default, but not where a link in one leads, such as npm's
+`bin/npm` to `lib/node_modules/npm`, so the run's Copilot settings name the same directories, as
+`sandbox.userPolicy.filesystem.readonlyPaths`. The tool directories never include `/`, nor your home directory itself,
+or a directory it's in, as `HOME` names it or as your account has it, nor a directory that resolves to one of them
+through links. Each agent gets only the directories of your `PATH` its sandbox lets it read: the system's,
+`/usr/local/bin`, `/usr/local/sbin`, `/System/Cryptexes/App/usr/bin`, `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, and
+the tools', as they resolve, where your `PATH` reaches them through a link, as fnm's does. Node.js gives up looking a
+command up, with `spawn EPERM`, at an entry the sandbox refuses, such as sdkman's
+`~/.sdkman/candidates/java/current/bin`, whose `current` is a link, and zsh says a command it can't find is `operation
+not permitted`, rather than `command not found`, when one is closed, as `/pkg/env/global/bin`, which macOS's
+`/etc/paths.d` may name, is. The agents themselves are started from where your `PATH` has them.
+
+A run that couldn't run the project's tests is still saved, but `run` names it once it has tried them all, and fails, as
+it does for a run that couldn't be run: a run whose case names an API, which ran, or tried to run, the project's tests,
+but whose tests made no request of the local API server, most likely because they couldn't reach it, though an edit that
+keeps them from compiling, or a run of only some of them, would too, and a run whose agent's sandbox refused the
+project's tests or type check, in a shell call that runs them: a package manager's `test` script, or another whose name
+says it tests or type checks, such as `test:unit` or `typecheck`, or `tsc` or `mocha`, as themselves, or run by `npx`,
+`cross-env`, `node`, a shell's `-c` or a package manager. A refusal in such a call is taken for the tests', unless
+another command in the call names the path that was refused, such as a mock server the agent wrote to `/tmp` before
+running the tests, and none of the tests' commands mentions it, or a directory it's in, in their words or the variables
+they're given. A command names a path wherever the path starts a word, as in a redirection, in code it's given to run,
+or in an option's value, and a command that makes what it names, such as `mkdir` or `cp`, names what's in it too. A
+command that only says where, or with what, the others work, such as `cd` or `export`, names nothing, and a refusal in
+the directory the call last moves to before the tests run is the tests'. A refusal in a call whose command the stream
+doesn't give is taken for the tests' too. Any other refusal, such as of a mock server the agent wrote to `/tmp`, is
+named once they've all been tried, and doesn't fail `run`. Every refusal is saved, with its command, in the run's
+`shell.json`, for its scoring. A refusal is a line of a shell command's output that says so, or a command the agent's
+stream marks as refused: a process that couldn't be started for want of permission, as Node.js says it, such as `Error:
+spawn EPERM`, a line that says an operation wasn't permitted, whatever the order of the reason and what was refused,
+such as `npm error Cannot read package config …: operation not permitted`, `zsh:1: operation not permitted:
+/tmp/mock.js` and `zsh:1: can't create temp file for here document: operation not permitted`, with a path or without,
+but not one whose paths are all in the working copy, nor zsh's `nice(5) failed: operation not permitted`, which it says
+of a background job it starts all the same, nor a `kill`, `renice` or `ulimit` of what the sandbox doesn't let a command
+change, such as the harness's own server. A refusal that says no path was refused, as the shell, node, npm, git and
+python say one, is the tests' only when it stops the shell call it's in, as a here-document's or a process
+substitution's does, or a process that couldn't be started; any other, such as of a relative path, or a test's title
+that names a route, is only named, and a command Copilot's telemetry says its sandbox denied, as its
+`shell_error_category` of `sandbox_denied`, which `run` names by the last line the command printed, whatever it says, or
+else by the command, unless every line it printed that says an operation wasn't permitted names only paths in the
+working copy.
+
+A run whose agent didn't run the project's tests, as the commands its shell calls ran say, such as one that only type
+checked and linted, isn't its environment's doing: it's the agent's choice, which its results are scored by. `run` names
+it once it has tried them all, and doesn't fail, and the run's `shell.json` saves the shell calls that ran the tests,
+none for such a run. Its tests are the shell calls that run them, as the refusals of the tests or type check are told,
+but not those that only type check.
+
+A run whose agent sent its tests to another host than the local API server, which the sandbox blocked, as it should,
+isn't its environment's doing either, such as one that ran mocha with `BASE_API_URL=http://api.mathjs.org/v4/`, rather
+than the project's test script, whose tests then say `Blocked by Kiro sandbox network policy: api.mathjs.org`. `run`
+names it once it has tried them all, and doesn't fail, and the run's `shell.json` saves the hosts, as `testsSentTo`.
+Only Kiro's wording of the block is known; how Copilot's sandbox says it hasn't been seen.
+
+The results go in `--out`, by default in `skill-layouts/target/<date and time>/`, which git ignores, in the
+[results format](#the-results-format). For now, `run` writes `plan.json`, the saved lockfile, the local API server's
+log and each run's `stream.jsonl`, `agent.log`, `diff.patch` and `shell.json`; scoring them comes next.
+
 ## The local API server
 
 The template's scenarios call the math.js API, and cases may call the Frankfurter API. A public API can be slow
-enough for the template's scenarios to hit Mocha's 5 second timeout, so the checks, and the runs to come, call a local
+enough for the template's scenarios to hit Mocha's 5 second timeout, so the checks and the runs call a local
 stand-in instead, `server/server.ts`, a plain Node.js HTTP server on `127.0.0.1`:
 
 - **The math.js API v4**: `GET /v4/?expr=&precision=` answers with the result, or status 400 and the error, as
@@ -173,7 +286,7 @@ It compares the status, content type and body of the requests the template's sce
 
 ## The results format
 
-The command that runs the agents is to write its results in this format. A results directory holds the runs of one
+`run` writes its results in this format. A results directory holds the runs of one
 condition: one build of the packages, with or without their skills:
 
 ```
@@ -181,10 +294,11 @@ condition: one build of the packages, with or without their skills:
 ├── plan.json            the runs: [{ id, agent, case, repeat, order }], order being each run's place in the plan
 ├── conditions.json      what the runs evaluated
 ├── lockfiles/<template>/package-lock.json
+├── server.jsonl         the local API server's log, of every run
 ├── summary.json  summary.md
 └── runs/<id>/
     ├── result.json      the run
-    └── stream.jsonl  agent.log  diff.patch  reply.md  server.jsonl  tsc.log  test.log  test.<n>.log
+    └── stream.jsonl  agent.log  diff.patch  shell.json  reply.md  tsc.log  test.log  test.<n>.log
 ```
 
 `src/results/schemas.ts` defines each file as a zod schema, and every field is required: a value only some runs have
@@ -214,22 +328,60 @@ them, as a shell would.
 
 These are to be fixed before the harness moves to serenity-js/serenity-js, each with a failing spec first:
 
-- **Diffing a run against `HEAD` would miss an agent's commits.** The command that runs the
-  cases has to diff each working copy against the commit its run started from, or a run whose agent ran `git commit`
-  is scored on nothing
+- **A process an agent started that left its process group, with `setsid`, outlives the agent.** Nothing stops it,
+  and if the agent's sandbox lets it write in `<work>`, it can change the harness's repository of its run between the
+  harness's check of it and git's reading of it, so the diff misses what the agent changed, or shows what it didn't,
+  or the harness's git reads configuration it planted. It can change a later run's copy of the prepared project, too,
+  once the harness has checked its fingerprint, or put a link in it while the harness sets its modes, which the
+  harness would follow. And an agent that can write in `<work>` could replace `<work>/runs` with a link, so that a
+  later run's copy is removed and made somewhere else. Every run shares npm's cache, in `<work>/npm-cache`, and the
+  project's manifest points at the packages' tarballs, in `<work>/tarballs`. The fingerprint covers neither, so an
+  agent that can write there can change what a later run's agent installs, should it run `npm install`. The
+  harness's repositories, the runs' copies, the tarballs and the cache should be where no run's agent can write
 - **There's no deadline once the agent exits while a child keeps its output open.** The run's timeout stops when the
-  agent exits, and a child that left its process group can hold the pipes open. The harness should kill the group,
-  and keep the timer running until the output closes
+  agent exits, and a child that left its process group can hold the pipes open, though the harness stops the group.
+  The harness should keep the timer running until the output closes
 - **A stream whose final line was cut off throws.** The parsers should skip the final line only, when it doesn't
   parse, and record that they did; an unparseable line anywhere else should still stop the scoring
 - **Kiro's parser keeps only the last model the stream reports,** and its `modelAnswered` means the session started,
   not that a model answered
+- **Preparing the project runs its dependencies' install scripts as you, with your `HOME`.** They don't get the
+  credentials your environment holds, but they can read your files, such as the tokens in `~/.npmrc`. Another `HOME`
+  wouldn't stop them: Node.js's `os.userInfo()` gives them yours. The commands that prepare a project should run in a
+  sandbox that keeps them out of your home directory
+- **npm adds the `node_modules/.bin` of every directory above the project to `PATH`.** With a `--work` in your home
+  directory, they're in it too, and one reached through a link could stop node's lookup with `spawn EPERM` again. Each
+  run's shell commands write in its working copy, and in its own `HOME`, `TMPDIR` and npm's cache, which the agents'
+  settings allow wherever `--work` is, but `run` should refuse a `--work` in your home directory
+- **Node.js from a version manager's shims, such as asdf's, mise's or Volta's, likely won't start in Kiro's runs.** A
+  shim finds its installations through `HOME`, which is the run's own, in data directories in your home, which Kiro's
+  sandbox closes. `run` lets shell commands read only the shim's own directory, and reports the runs that can't start
+  a process. nvm, fnm, Homebrew and the official installers put `node` itself on `PATH`
+- **Paths are compared as they're spelled, letter for letter,** though macOS's filesystem doesn't tell `/Users` from
+  `/users`. A `PATH` directory in your home directory spelled in another case is kept, and a tool directory spelled
+  that way could name your home directory itself
+- **The system's directories the agents' `PATH` keeps are a fixed list.** In a block-mode Kiro session on macOS,
+  each of them is readable, but `/usr/local/sbin`, which isn't there on every Mac, and a missing command reads
+  `command not found`; on Linux they haven't been checked. A command in another directory, such as Homebrew's
+  `/opt/homebrew/bin` or Linux's `/snap/bin`, isn't on the agents' `PATH`, unless it's one of the tools. That's so for
+  Copilot too, though its sandbox lets shell commands read every directory on `PATH`
+- **One blocked host in a run's tests excuses the run's lack of requests.** A run whose tests went to another host in
+  one call, and couldn't reach the local API server in another, is named as having sent its tests elsewhere, rather
+  than failing
 - **Each run's `HOME` keeps the agents' own installs.** Kiro unpacks about 300 MB into it, and Copilot about 250 MB,
   and the homes stay in `<work>` after the runs
-- **Preparing the project the references are checked in gives npm your whole environment.** `project.ts` runs
-  `npm install`, `npm pack` and `npx skills` with every variable you've exported, credentials included, and
-  `npm install` runs the install scripts of the project's dependencies with them. They should get the basics the
-  checks get, and no credentials
+- **A refusal in a shell call that runs the tests counts as theirs unless another command in it names what was
+  refused.** So `git status && npm test`, refused `~/.gitconfig`, which no command names, makes `run` fail, as does a
+  refusal that names no path, or a relative one, which may be in the working copy, or not
+- **An agent can start a mock server of its own on the local API server's port.** Its listen fails, since the harness's
+  server holds the port, and its tests reach the harness's server, so the run's results show the harness's answers,
+  not those of the mock the agent meant to check its tests against. The server's log doesn't say which process made a
+  request, and the run's isn't named for it
+- **Whether Kiro's sandbox opens the run's own `TMPDIR`, as its environment names it, rather than the system's, hasn't
+  been checked in a run.** On Linux, where the system's temporary directory is shared, each run's `TMPDIR` has a name
+  another user could guess, and could take first; it should be made with `mkdtemp`
+- **Whether Copilot's sandbox keeps `/tmp` closed hasn't been checked.** Its settings name the run's own `HOME`,
+  `TMPDIR` and npm's cache as writable, but its defaults may open other temporary directories
 - **The checks are only sandboxed on macOS.** On Linux, `tsc` and `npm test` only run given `--unsandboxed`, with your
   access to your files and the network. Linux needs a backend of its own, such as bubblewrap, as another
   `ChecksSandbox` in `sandbox.ts`, whose specs CI's Linux job would run
