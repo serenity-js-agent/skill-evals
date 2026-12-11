@@ -12,6 +12,8 @@ import { adapterOf, AGENTS } from './agents/index.ts';
 import type { run as runCommand } from './child-processes.ts';
 import type { Filesystem } from './filesystem.ts';
 import { GIT_SETTINGS, gitEnvironment } from './git.ts';
+import { addedLinesOf } from './project.ts';
+import { Change, type SourceFile } from './rules.ts';
 import { basicsOf } from './run-environment.ts';
 import { fingerprintOf, gitEntriesUnder } from './tree.ts';
 import { projectPathProblem } from './working-copy-paths.ts';
@@ -59,6 +61,9 @@ const SETTINGS = [
     '-c', 'user.name=skill-layouts', '-c', 'user.email=skill-layouts@localhost', '-c', 'commit.gpgsign=false',
     '-c', 'attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904',
 ];
+
+/** The modes git gives a regular file, as against a link, 120000, or a repository's commit, 160000 */
+const REGULAR_FILES = new Set([ '100644', '100755' ]);
 
 export class RunRepository {
 
@@ -117,7 +122,43 @@ export class RunRepository {
             throw new Error(`the agent left a repository in ${ nested }, which would hide the files in it from the diff`);
         }
         this.add(directory, start.exclusions);
-        return this.git(directory, 'diff', '--cached', '--no-ext-diff', '--no-textconv', '--text', start.commit);
+        // without renames, as the rules' examples are diffed, so a file the agent moved has every line of it added
+        return this.git(directory, 'diff', '--cached', '--no-renames', '--no-ext-diff', '--no-textconv', '--text', start.commit);
+    }
+
+    /**
+     * What the pattern rules score of a run: the TypeScript files it added lines to, as `diff`, its diffSince, has
+     * them, with those lines, and the project's TypeScript files as the run started. Each is read from the harness's
+     * repository, as git has it, rather than from the working copy, so a link the agent left there is no file of the
+     * run's, and nothing it points to is read.
+     */
+    changeSince(directory: string, start: RunStart, diff: string): Change {
+        const added = addedLinesOf(diff);
+        // the whole index, rather than a pathspec of each path, which could be more than a command line takes
+        const changed = this.filesIn(directory, this.git(directory, 'ls-files', '--stage', '-z')).flatMap(file => {
+            const addedLines = added.get(file.path);
+            return addedLines === undefined ? [] : [ { ...file, addedLines } ];
+        });
+        return Change.of(
+            changed,
+            this.filesIn(directory, this.git(directory, 'ls-tree', '-r', '-z', start.commit)),
+        );
+    }
+
+    /**
+     * The regular TypeScript files of git's listing, `ls-tree`'s or `ls-files --stage`'s, NUL-terminated, each as
+     * `<mode> <type or object> <object or stage>\t<path>`, with their content, by path
+     */
+    private filesIn(directory: string, listing: string): SourceFile[] {
+        return listing.split('\0').filter(Boolean)
+            .map(entry => {
+                const [ fields, path ] = [ entry.slice(0, entry.indexOf('\t')), entry.slice(entry.indexOf('\t') + 1) ];
+                const [ mode, ...rest ] = fields.split(' ');
+                return { mode, object: rest.find(field => /^[\da-f]{40,64}$/.test(field)), path };
+            })
+            .filter((entry): entry is { mode: string, object: string, path: string } => REGULAR_FILES.has(entry.mode) && entry.path.endsWith('.ts') && entry.object !== undefined)
+            .sort((one, other) => one.path < other.path ? -1 : one.path > other.path ? 1 : 0)
+            .map(({ object, path }) => ({ path, content: this.git(directory, 'cat-file', 'blob', object) }));
     }
 
     private refuseChanged(directory: string, start: RunStart): void {

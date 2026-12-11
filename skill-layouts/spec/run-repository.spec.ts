@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -53,6 +53,17 @@ describe("a run's repository", () => {
 
         expect(diff).toContain('-export const greeting = "Hello";\n+export const greeting = "Hi";');
         expect(diff).toContain('+++ b/src/visitor.ts');
+    });
+
+    it("diffs a file the agent moved as one it deleted and one it added, every line of it, as the rules' examples are diffed", () => {
+        write('src/greeting.ts', Array.from({ length: 20 }, (_, line) => `export const greeting${ line } = "Hello";\n`).join(''));
+        const start = repository().start(directory, []);
+        renameSync(join(directory, 'src', 'greeting.ts'), join(directory, 'src', 'greetings.ts'));
+
+        const diff = repository().diffSince(directory, start);
+
+        expect(diff).not.toContain('rename from');
+        expect(repository().changeSince(directory, start, diff).files.map(({ path, addedLines }) => `${ path } ${ addedLines.size }`)).toEqual([ 'src/greetings.ts 20' ]);
     });
 
     it('diffs what the agent committed itself too, since it diffs against the commit the run started from, not HEAD', () => {
@@ -233,6 +244,64 @@ describe("a run's repository", () => {
         execFileSync('git', [ 'init', '--quiet' ], { cwd: join(directory, 'NODE_MODULES', 'app'), env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_GLOBAL: '/dev/null' } });
 
         expect(() => repository().diffSince(directory, start)).toThrow('the agent left a repository in NODE_MODULES/app/.git, which would hide the files in it from the diff');
+    });
+
+    describe("gives the pattern rules a run's TypeScript files", () => {
+
+        it('as the run started with them, and those it added lines to as its diff has them, with the lines it added', () => {
+            write('src/names.ts', 'export const names = [];\n');
+            const start = repository().start(directory, []);
+            write('src/greeting.ts', 'export const greeting = "Hello";\nexport const farewell = "Bye";\n');
+            write('src/visitor.ts', 'export const visitor = "Ada";\n');
+            write('README.md', 'A greeter\n');
+            const diff = repository().diffSince(directory, start);
+
+            const change = repository().changeSince(directory, start, diff);
+
+            expect(change.before.map(({ path, content }) => `${ path }: ${ content }`)).toEqual([
+                'src/greeting.ts: export const greeting = "Hello";\n',
+                'src/names.ts: export const names = [];\n',
+            ]);
+            expect(change.files.map(({ path, content, addedLines }) => `${ path } ${ [ ...addedLines ].join(',') }: ${ content }`)).toEqual([
+                'src/greeting.ts 2: export const greeting = "Hello";\nexport const farewell = "Bye";\n',
+                'src/visitor.ts 1: export const visitor = "Ada";\n',
+            ]);
+        });
+
+        it("with the lines it added as its diff counts them, though a line the agent wrote reads as another file's header", () => {
+            write('src/other.ts', 'export const other = 1;\n');
+            const start = repository().start(directory, []);
+            write('src/greeting.ts', 'export const greeting = "Hello";\n++ b/src/other.ts\n++ b/src\nlet loose = 1;\n');
+            const diff = repository().diffSince(directory, start);
+
+            const change = repository().changeSince(directory, start, diff);
+
+            expect(change.files.map(({ path, addedLines }) => `${ path } ${ [ ...addedLines ].join(',') }`)).toEqual([ 'src/greeting.ts 2,3,4' ]);
+        });
+
+        it("as git has them, not through a link the agent left, whose target isn't the run's", () => {
+            const start = repository().start(directory, []);
+            writeFileSync(join(root, 'secret.ts'), 'export const token = "gho_secret";\n');
+            symlinkSync(join(root, 'secret.ts'), join(directory, 'src', 'leaked.ts'));
+            const diff = repository().diffSince(directory, start);
+
+            const change = repository().changeSince(directory, start, diff);
+
+            expect(change.files.map(({ path }) => path)).toEqual([]);
+            expect(JSON.stringify(change)).not.toContain('gho_secret');
+        });
+
+        it('leaves out what the diff leaves out, such as node_modules', () => {
+            write('node_modules/x/index.ts', 'export const x = 1;\n');
+            const start = repository().start(directory, exclusionsOf({}));
+            write('node_modules/x/index.ts', 'export const x = 2;\n');
+            const diff = repository().diffSince(directory, start);
+
+            const change = repository().changeSince(directory, start, diff);
+
+            expect(change.before.map(({ path }) => path)).toEqual([ 'src/greeting.ts' ]);
+            expect(change.files).toEqual([]);
+        });
     });
 
     it('commits as the harness, whoever runs it', () => {

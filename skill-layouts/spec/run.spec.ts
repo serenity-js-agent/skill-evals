@@ -8,11 +8,12 @@ import type { StartAgent } from '../src/agent-runs.ts';
 import { ToolDirectories } from '../src/agent-tools.ts';
 import { NOT_INSTALLED } from '../src/agents/index.ts';
 import type { ServerRequest } from '../src/api-server.ts';
-import { type RunArguments, runCases, type RunCasesDependencies, runTemporaryDirectory } from '../src/commands/run.ts';
+import { installingSaid, type RunArguments, runCases, type RunCasesDependencies, runTemporaryDirectory } from '../src/commands/run.ts';
 import type { Config } from '../src/config.ts';
 import { nodeFilesystem } from '../src/filesystem.ts';
 import type { Randomness } from '../src/plan.ts';
 import { ResultsDirectory } from '../src/results/results-directory.ts';
+import { StopsTheEvaluation } from '../src/run-scoring.ts';
 
 const FIXTURE = join(import.meta.dirname, 'fixtures', 'specs');
 const template = { name: 'greeter', scripts: { test: 'cross-env GREETINGS_API=https://api.example.com mocha' } };
@@ -36,7 +37,25 @@ describe("a run's temporary directory", () => {
     });
 });
 
-describe('the run command', () => {
+describe('what run says as it prepares the project', () => {
+
+    it('names the packages whose skills it installs, and says when the packages ship none, as a clone from before they had skills does', () => {
+        const template = { directory: '/templates/mocha', commit: 'abc1234' };
+
+        expect(installingSaid(template, [ '/clone/packages/core/skills', '/clone/packages/rest/skills' ]))
+            .toBe('installing the packages into a copy of /templates/mocha, at abc1234, with the skills core and rest ship');
+        expect(installingSaid(template, [ '/clone/packages/core/skills' ])).toBe('installing the packages into a copy of /templates/mocha, at abc1234, with the skills core ships');
+        expect(installingSaid(template, [ '/clone/packages/core/skills', '/clone/packages/mocha/skills', '/clone/packages/rest/skills' ]))
+            .toBe('installing the packages into a copy of /templates/mocha, at abc1234, with the skills core, mocha and rest ship');
+        expect(installingSaid(template, [])).toBe('installing the packages into a copy of /templates/mocha, at abc1234: none of them ships a skill');
+    });
+});
+
+// These specs run the whole command: up to 9 runs, each copying the prepared project and starting about 13 git
+// processes, for its repositories, its diff and the change the rules score, besides the git diffs of the rules'
+// examples, as the specs directory is read. Locally each takes up to 2 s, but on CI's macOS runners they took up to
+// 7.8 s, slowest for the first of them and while other spec files ran alongside, so they get 30 s rather than vitest's 5
+describe('the run command', { timeout: 30_000 }, () => {
 
     let root: string;
     let specs: string;
@@ -45,16 +64,24 @@ describe('the run command', () => {
     let started: Array<{ command: string, cwd: string, env: NodeJS.ProcessEnv }>;
     let serverLogs: string[];
     let checks: string[];
+    /** The harness's checks of the runs, tsc and npm test, each with the run it checked */
+    let checked: string[];
 
     let requests: ServerRequest[];
     /** What the local API server logs of a request, as the agent's npm test makes one, or the harness's probe */
     const request = (probe = false): ServerRequest => ({ at: new Date().toISOString(), method: 'GET', path: '/v4/?expr=2%2B2', probe });
 
-    /** A stream in which the agent ran the project's tests, as either agent's adapter reads it */
+    /**
+     * A stream in which the agent ran the project's tests, as either agent's adapter reads it, and scores it: Kiro's
+     * with the model config.json pins, and Copilot's, whose pin is auto, with its result record
+     */
     const testedStream = `${ [
         { type: 'runStarted', data: { payloadSchema: 'acp' } },
-        { type: 'sessionUpdate', data: { update: { sessionUpdate: 'tool_call', toolCallId: 't', kind: 'execute', rawInput: { command: 'npm test' } } } },
+        { type: 'sessionUpdate', data: { update: { sessionUpdate: 'config_option_update', configOptions: [ { id: 'model', currentValue: 'claude-sonnet-5.5' } ] } } },
+        { type: 'sessionUpdate', data: { update: { sessionUpdate: 'tool_call', toolCallId: 't', kind: 'execute', status: 'completed', rawInput: { command: 'npm test' } } } },
         { type: 'tool.execution_start', data: { toolCallId: 't', toolName: 'bash', arguments: { command: 'npm test' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 't', success: true } },
+        { type: 'result', usage: { premiumRequests: 1 } },
     ].map(event => JSON.stringify(event)).join('\n') }\n`;
     const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name), 'utf8');
 
@@ -68,7 +95,7 @@ describe('the run command', () => {
 
     const dependencies = (overrides: Partial<RunCasesDependencies> = {}): RunCasesDependencies => ({
         config,
-        host: { PATH: '/usr/bin:/bin', HOME: '/home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' },
+        host: { PATH: '/usr/bin:/bin', HOME: '/no-such-home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' },
         userHome: join(root, 'user-home'),
         prepare: (from, lockfile) => {
             checks.push('prepare');
@@ -79,7 +106,7 @@ describe('the run command', () => {
             return project;
         },
         withServer: (log, use) => (serverLogs.push(log), use({ urls: { mathjs: 'http://127.0.0.1:4170/v4/', frankfurter: 'http://127.0.0.1:4170/v1' }, requests: () => [ ...requests ] })),
-        tools: ToolDirectories.of([ '/home/user/.nvm/versions/node/v24.11.0' ], '/home/user'),
+        tools: ToolDirectories.of([ '/no-such-home/user/.nvm/versions/node/v24.11.0' ], '/no-such-home/user'),
         temporaryDirectory: id => join(root, 'tmp', id),
         startAgent: agent,
         versionOf: agent => `${ agent } 1.0.0`,
@@ -87,6 +114,13 @@ describe('the run command', () => {
         checkPort: async () => {
             checks.push('port');
         },
+        checks: (command, checkArgs, { cwd, logFile }) => {
+            checked.push(`${ command } ${ checkArgs.join(' ') } in ${ cwd.split('/').at(-1) }`);
+            writeFileSync(logFile, '');
+            return { exitCode: 0, log: '', sandboxed: true };
+        },
+        checksSandboxProblems: () => [],
+        probe: async () => [],
         randomness: scripted([ 'aaaa0001', 'aaaa0002', 'aaaa0003', 'aaaa0004' ]),
         filesystem: nodeFilesystem(),
         log: () => undefined,
@@ -104,6 +138,7 @@ describe('the run command', () => {
         serverLogs = [];
         requests = [];
         checks = [];
+        checked = [];
     });
     afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -119,6 +154,157 @@ describe('the run command', () => {
             'copilot aaaa0001', 'copilot aaaa0002', 'kiro-cli aaaa0003', 'kiro-cli aaaa0004',
         ]);
         expect(plan.every(({ id }) => existsSync(new ResultsDirectory(args.out, nodeFilesystem()).run(id).stream))).toBe(true);
+    });
+
+    it("scores every run once its agent has finished, with the harness's own tsc and npm test in its working copy, and saves its result", async () => {
+        const logged: string[] = [];
+
+        await runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ log: message => logged.push(message) }));
+
+        const results = new ResultsDirectory(args.out, nodeFilesystem());
+        expect(checked).toEqual([
+            'npx tsc --noEmit in aaaa0001', 'npm test in aaaa0001', 'npx tsc --noEmit in aaaa0002', 'npm test in aaaa0002',
+        ]);
+        expect([ 'aaaa0001', 'aaaa0002' ].map(id => [ results.result(id).outcome, results.result(id).trace!.models ])).toEqual([
+            [ 'correct', [ 'claude-sonnet-5.5' ] ], [ 'correct', [ 'claude-sonnet-5.5' ] ],
+        ]);
+        expect(logged).toContain('1/2 aaaa0001: kiro on greet-a-visitor, scored: correct, its loading n/a, and 0 of the 0 rules that apply to its change passed');
+    });
+
+    it("gives a run's loading n/a when the packages don't ship the skill files its case needs, says so before the runs start, and names the files once they're done", async () => {
+        const logged: string[] = [];
+
+        await runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ log: message => logged.push(message) }));
+
+        const results = new ResultsDirectory(args.out, nodeFilesystem());
+        expect(results.result('aaaa0001').loading).toMatchObject({ verdict: 'n/a', unshipped: [ '@example/greetings/writing-greetings/SKILL.md' ] });
+        const before = logged.indexOf("the packages ship none of the skill files greet-a-visitor needs, @example/greetings/writing-greetings/SKILL.md, so its runs' loading is n/a");
+        expect(before).toBeGreaterThan(-1);
+        expect(before).toBeLessThan(logged.findIndex(message => message.startsWith('1/2 ')));
+        expect(logged).toContain("2 of 2 runs were scored without skill files their cases need, which the packages don't ship: greet-a-visitor (@example/greetings/writing-greetings/SKILL.md): aaaa0001, aaaa0002");
+    });
+
+    it("says nothing before the runs of a case whose packages ship some of the skill files it needs, scores its loading over those, and names the rest once they're done", async () => {
+        const definition = join(specs, 'cases', 'greet-a-visitor', 'case.json');
+        writeFileSync(definition, JSON.stringify({ ...JSON.parse(readFileSync(definition, 'utf8')), skills: [ '@example/greetings/writing-greetings/SKILL.md', '@example/greetings/writing-greetings/tone.md' ] }));
+        const shipping: RunCasesDependencies['prepare'] = (from, lockfile) => {
+            const project = dependencies().prepare(from, lockfile);
+            mkdirSync(join(project, 'node_modules', '@example', 'greetings', 'skills', 'writing-greetings'), { recursive: true });
+            writeFileSync(join(project, 'node_modules', '@example', 'greetings', 'skills', 'writing-greetings', 'SKILL.md'), '# Writing greetings\n');
+            return project;
+        };
+        const logged: string[] = [];
+
+        await runCases({ ...args, agents: [ 'kiro' ], repeats: 1 }, dependencies({ prepare: shipping, log: message => logged.push(message) }));
+
+        expect(new ResultsDirectory(args.out, nodeFilesystem()).result('aaaa0001').loading).toMatchObject({ verdict: 'fail', needed: [ 'writing-greetings/SKILL.md' ], unshipped: [ '@example/greetings/writing-greetings/tone.md' ] });
+        expect(logged.filter(message => message.startsWith('the packages ship none'))).toEqual([]);
+        expect(logged).toContain("1 of 1 run was scored without skill files its case needs, which the packages don't ship: greet-a-visitor (@example/greetings/writing-greetings/tone.md): aaaa0001");
+    });
+
+    it("scores a run's loading against the skill files the packages ship, when they ship those its case needs", async () => {
+        const logged: string[] = [];
+        const shipping: RunCasesDependencies['prepare'] = (from, lockfile) => {
+            const project = dependencies().prepare(from, lockfile);
+            mkdirSync(join(project, 'node_modules', '@example', 'greetings', 'skills', 'writing-greetings'), { recursive: true });
+            writeFileSync(join(project, 'node_modules', '@example', 'greetings', 'skills', 'writing-greetings', 'SKILL.md'), '# Writing greetings\n');
+            return project;
+        };
+
+        await runCases({ ...args, agents: [ 'kiro' ], repeats: 1 }, dependencies({ prepare: shipping, log: message => logged.push(message) }));
+
+        expect(new ResultsDirectory(args.out, nodeFilesystem()).result('aaaa0001').loading).toMatchObject({ verdict: 'fail', missing: [ 'writing-greetings/SKILL.md' ], unshipped: [] });
+        expect(logged.filter(message => message.includes('loading is n/a'))).toEqual([]);
+    });
+
+    it("scores a run whose agent exited with an error, and left a stream that can't be read, as an agent failure, without a trace", async () => {
+        const crashed: StartAgent = async (command, agentArgs, options) => {
+            await agent(command, agentArgs, options);
+            writeFileSync(options.stdout, '');
+            return { exitCode: 1, durationMs: 1, timedOut: false };
+        };
+
+        await runCases({ ...args, agents: [ 'kiro' ], repeats: 1 }, dependencies({ startAgent: crashed }));
+
+        expect(new ResultsDirectory(args.out, nodeFilesystem()).result('aaaa0001')).toMatchObject({ outcome: 'agent-failure', trace: null });
+    });
+
+    it("names a run whose stream its agent's adapter can't read as one that couldn't be scored, and goes on with the others", async () => {
+        const unreadable: StartAgent = async (command, agentArgs, options) => {
+            const finished = await agent(command, agentArgs, options);
+            if (options.cwd.endsWith('aaaa0001')) {
+                writeFileSync(options.stdout, `${ testedStream.split('\n')[0] }\n{"type":\n${ testedStream.split('\n').slice(1).join('\n') }`);
+            }
+            return finished;
+        };
+
+        await expect(runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ startAgent: unreadable }))).rejects.toThrow(
+            "1 of 2 runs couldn't be scored: aaaa0001 (line 2 of the stream isn't JSON, and isn't its last, which only an agent stopped while it wrote cuts off)",
+        );
+        const results = new ResultsDirectory(args.out, nodeFilesystem());
+        expect([ results.hasResult('aaaa0001'), results.hasResult('aaaa0002') ]).toEqual([ false, true ]);
+    });
+
+    it('stops at a run whose agent answered with another model than config.json pins, and starts no other agent', async () => {
+        const otherModel: StartAgent = async (command, agentArgs, options) => {
+            const finished = await agent(command, agentArgs, options);
+            writeFileSync(options.stdout, testedStream.replace('claude-sonnet-5.5', 'claude-haiku-4.5'));
+            return finished;
+        };
+
+        await expect(runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ startAgent: otherModel }))).rejects.toThrow(
+            'run aaaa0001: the run used claude-haiku-4.5, but config.json pins claude-sonnet-5.5',
+        );
+        expect(started).toHaveLength(1);
+    });
+
+    it('says, when it stops, what went wrong with the runs it tried', async () => {
+        const troubled: StartAgent = async (command, agentArgs, options) => {
+            const finished = await agent(command, agentArgs, options);
+            writeFileSync(options.stdout, options.cwd.endsWith('aaaa0001')
+                ? `${ testedStream.split('\n')[0] }\n{"type":\n${ testedStream.split('\n').slice(1).join('\n') }`
+                : testedStream.replace('claude-sonnet-5.5', 'claude-haiku-4.5'));
+            return finished;
+        };
+
+        await expect(runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ startAgent: troubled }))).rejects.toThrow(
+            new StopsTheEvaluation("run aaaa0002: the run used claude-haiku-4.5, but config.json pins claude-sonnet-5.5; and of the runs it tried, 1 of 2 runs couldn't be scored: aaaa0001 (line 2 of the stream isn't JSON, and isn't its last, which only an agent stopped while it wrote cuts off)"),
+        );
+    });
+
+    it("stops when the local API server doesn't answer the harness's probe after a run's npm test fails, and says how many runs it didn't start", async () => {
+        const failing: RunCasesDependencies['checks'] = (command, checkArgs, { logFile }) => (writeFileSync(logFile, ''), { exitCode: checkArgs.includes('test') ? 1 : 0, log: '', sandboxed: true });
+
+        await expect(runCases({ ...args, agents: [ 'kiro' ] }, dependencies({ checks: failing, probe: async urls => urls }))).rejects.toThrow(
+            new StopsTheEvaluation("run aaaa0001: the local API server doesn't answer: http://127.0.0.1:4170/v4/?expr=1; 1 of 2 runs wasn't started"),
+        );
+        expect(started).toHaveLength(1);
+
+        started = [];
+        await expect(runCases({ ...args, agents: [ 'kiro', 'copilot' ], out: join(root, 'out-4') }, dependencies({ checks: failing, probe: async urls => urls }))).rejects.toThrow(
+            new StopsTheEvaluation("run aaaa0001: the local API server doesn't answer: http://127.0.0.1:4170/v4/?expr=1; 3 of 4 runs weren't started"),
+        );
+        expect(started).toHaveLength(1);
+    });
+
+    it('says, of a run whose stream was cut off at its last line, that it was, as it scores it', async () => {
+        const cut: StartAgent = async (command, agentArgs, options) => {
+            const finished = await agent(command, agentArgs, options);
+            writeFileSync(options.stdout, `${ testedStream }{"type":"sessionUp`);
+            return finished;
+        };
+        const logged: string[] = [];
+
+        await runCases({ ...args, agents: [ 'kiro' ], repeats: 1 }, dependencies({ startAgent: cut, log: message => logged.push(message) }));
+
+        expect(logged).toContain('1/1 aaaa0001: kiro on greet-a-visitor, scored: correct, its loading n/a, and 0 of the 0 rules that apply to its change passed, from a stream cut off at its last line');
+    });
+
+    it("refuses to start where the harness can't sandbox its checks, before it prepares anything", async () => {
+        await expect(runCases(args, dependencies({ checksSandboxProblems: () => [ 'sandbox-exec is macOS\'s, and this is linux' ] }))).rejects.toThrow(
+            "nothing run: sandbox-exec is macOS's, and this is linux",
+        );
+        expect([ ...checks, ...checked ]).toEqual([]);
     });
 
     it("fails, once every run has been tried, naming the runs that couldn't run the project's tests: those that ran them but made no request of the local API server, and those whose sandbox refused their tests or type check", async () => {
@@ -339,25 +525,25 @@ describe('the run command', () => {
     });
 
     it("starts each agent where the host's PATH has it, since the agent's own PATH may leave out the directory it's in", async () => {
-        const host = { PATH: '/home/user/.local/bin:/usr/bin:/bin', HOME: '/home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' };
+        const host = { PATH: '/no-such-home/user/.local/bin:/usr/bin:/bin', HOME: '/no-such-home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' };
 
-        await runCases(args, dependencies({ host, locate: command => `/home/user/.local/bin/${ command }` }));
+        await runCases(args, dependencies({ host, locate: command => `/no-such-home/user/.local/bin/${ command }` }));
 
-        expect(started.map(({ command }) => command)).toEqual([ 'copilot', 'copilot', 'kiro-cli', 'kiro-cli' ].map(command => `/home/user/.local/bin/${ command }`));
+        expect(started.map(({ command }) => command)).toEqual([ 'copilot', 'copilot', 'kiro-cli', 'kiro-cli' ].map(command => `/no-such-home/user/.local/bin/${ command }`));
         expect(started.map(({ env }) => env.PATH)).toEqual(Array(4).fill('/usr/bin:/bin'));
     });
 
     it("lets Kiro's and Copilot's sandboxed commands read the tools it finds, and gives every agent a PATH of only the system's directories and the tools'", async () => {
-        const host = { PATH: '/home/user/.sdkman/candidates/java/current/bin:/home/user/.nvm/versions/node/v24.11.0/bin:/usr/bin:/bin', HOME: '/home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' };
+        const host = { PATH: '/no-such-home/user/.sdkman/candidates/java/current/bin:/no-such-home/user/.nvm/versions/node/v24.11.0/bin:/usr/bin:/bin', HOME: '/no-such-home/user', KIRO_API_KEY: 'kiro-key', COPILOT_GITHUB_TOKEN: 'github_pat_1' };
 
         await runCases(args, dependencies({ host }));
 
-        expect(started.map(({ env }) => env.PATH)).toEqual(Array(4).fill('/home/user/.nvm/versions/node/v24.11.0/bin:/usr/bin:/bin'));
+        expect(started.map(({ env }) => env.PATH)).toEqual(Array(4).fill('/no-such-home/user/.nvm/versions/node/v24.11.0/bin:/usr/bin:/bin'));
         expect(started.map(({ env }) => env.TMPDIR)).toEqual([ 'aaaa0001', 'aaaa0002', 'aaaa0003', 'aaaa0004' ].map(id => join(root, 'tmp', id)));
         const kiroHome = started.find(({ command }) => command === 'kiro-cli')!.env.KIRO_HOME!;
-        expect(readFileSync(join(kiroHome, 'settings', 'permissions.yaml'), 'utf8')).toContain('match: ["/home/user/.nvm/versions/node/v24.11.0/**"]');
+        expect(readFileSync(join(kiroHome, 'settings', 'permissions.yaml'), 'utf8')).toContain('match: ["/no-such-home/user/.nvm/versions/node/v24.11.0/**"]');
         const copilotHome = started.find(({ command }) => command === 'copilot')!.env.COPILOT_HOME!;
-        expect(JSON.parse(readFileSync(join(copilotHome, 'settings.json'), 'utf8')).sandbox.userPolicy.filesystem.readonlyPaths).toEqual([ '/home/user/.nvm/versions/node/v24.11.0' ]);
+        expect(JSON.parse(readFileSync(join(copilotHome, 'settings.json'), 'utf8')).sandbox.userPolicy.filesystem.readonlyPaths).toEqual([ '/no-such-home/user/.nvm/versions/node/v24.11.0' ]);
     });
 
     it("prepares the project once, from the template at the projects' commit, with its lockfile in the results", async () => {

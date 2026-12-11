@@ -29,8 +29,8 @@ export interface CaseDefinition {
     /** The rules whose right answer the case exercises. Every rule is scored on every run, whether the case lists it or not */
     rules: string[];
     /**
-     * The skill files an agent has to read, as <package>/<skill>/<path>. An empty list makes the case a control: its
-     * loading passes only when the run reads no skill file
+     * The skill files an agent has to read, as <package>/<skill>/<path>. An empty list makes the case one whose loading
+     * is n/a, whatever the run reads, which its results record
      */
     skills: string[];
     /** The local API server's APIs its scenarios call, which the harness probes when npm test fails */
@@ -143,6 +143,20 @@ export class Case {
         this.definition = definition;
         this.prompt = prompt;
         this.expected = expected;
+    }
+
+    /**
+     * The skill files the case needs, as the agents' streams name the files they read: `<skill>/<path>`, without the
+     * package that ships the skill, since a skill is read wherever it's linked, whichever package's it is
+     */
+    skillFiles(): string[] {
+        return this.definition.skills.map(file => file.replace(/^(@[\w.-]+\/)?[\w.-]+\//, ''));
+    }
+
+    /** skillFiles, but for those of `unshipped`, as the case names them, by their package, which the packages don't ship */
+    skillFilesExcept(unshipped: readonly string[]): string[] {
+        const files = this.skillFiles();
+        return this.definition.skills.flatMap((file, index) => unshipped.includes(file) ? [] : [ files[index] ]);
     }
 
     /** What the case names that the specs don't have: its project, and its rules, by the names of their directories */

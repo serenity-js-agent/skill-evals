@@ -9,11 +9,13 @@ import type { Finished } from './child-processes.ts';
 import { type Filesystem, writeJsonTo } from './filesystem.ts';
 import type { ResultsDirectory } from './results/results-directory.ts';
 import type { PlannedRun } from './results/schemas.ts';
+import type { Change } from './rules.ts';
 import { RunEnvironment } from './run-environment.ts';
 import { exclusionsOf, type RunRepository } from './run-repository.ts';
 import { hostsBlockedIn, runsTheTests, type SandboxDenial } from './sandbox-denials.ts';
 import type { Case, Project } from './specs.ts';
 import type { Work } from './work.ts';
+import type { WorkingCopy } from './working-copy-paths.ts';
 
 /** Starts an agent's command, with its output in files, and stops it when it runs out of time, as spawnWithTimeout does */
 export type StartAgent = (
@@ -58,6 +60,13 @@ export interface PerformedRun extends Finished {
     readonly testCommands: readonly string[];
     /** The hosts other than the local API server the tests were sent to, which the sandbox blocked, as its results save them */
     readonly testsSentTo: readonly string[];
+    /** The run's working copy, with its real path as it was before the agent ran */
+    readonly workingCopy: WorkingCopy;
+    /**
+     * What the pattern rules score of the run: the files its diff added lines to, and the project's as it started, read
+     * from the harness's repository as soon as the diff is made, before anything else runs in the working copy
+     */
+    readonly change: Change;
 }
 
 export interface AgentRunsDependencies {
@@ -129,7 +138,9 @@ export class AgentRuns {
         if (fingerprint(directory) !== prepared.fingerprint) {
             throw new Error(`the copy of the prepared project in ${ directory } isn't as the project, in ${ prepared.directory }, is: it may have a named pipe or a socket, which aren't copied, or something changed one of them while it was copied`);
         }
-        projects.layOver(projects.at(directory), project, urls);
+        // its real path resolved now, before the agent runs, so the run's scoring can refuse one the agent moved
+        const workingCopy = projects.at(directory);
+        projects.layOver(workingCopy, project, urls);
         const start = repository.start(directory, exclusionsOf(project.definition));
 
         const homes = prepareHomes(work.homes(planned.id), work.npmCache, tools, temporaryDirectory(planned.id));
@@ -143,8 +154,11 @@ export class AgentRuns {
         // started from where the host's PATH has it, since the PATH it's given may not have it
         const finished = await startAgent(locate(command) ?? command, args, { cwd: directory, env, stdout: files.stream, stderr: files.agentLog, timeoutMs: runTimeoutMinutes * 60_000 })
             .catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+        let change: Change;
         try {
-            filesystem.writeFile(files.diff, repository.diffSince(directory, start));
+            const diff = repository.diffSince(directory, start);
+            filesystem.writeFile(files.diff, diff);
+            change = repository.changeSince(directory, start, diff);
         }
         catch (error) {
             if (finished instanceof Error) {
@@ -166,14 +180,14 @@ export class AgentRuns {
         if (finished instanceof Error) {
             throw finished;
         }
-        const workingCopy = [ ...new Set([ directory, filesystem.resolve(directory) ]) ];
+        const spellings = [ ...new Set([ directory, filesystem.resolve(directory) ]) ];
         const stream = filesystem.readFile(files.stream) ?? '';
-        const sandboxDenials = adapterOf(planned.agent).sandboxDenials(stream, workingCopy);
+        const sandboxDenials = adapterOf(planned.agent).sandboxDenials(stream, spellings);
         const testCalls = adapterOf(planned.agent).shellCalls(stream).filter(call => runsTheTests(call.command));
         const testCommands = testCalls.map(({ command }) => command);
         // the hosts the tests were sent to, rather than the local API server, which the sandbox blocked
         const testsSentTo = hostsBlockedIn(testCalls.flatMap(({ output }) => output));
         writeJsonTo(filesystem, files.shell, { testCommands, testsSentTo, sandboxDenials });
-        return { id: planned.id, ...finished, environment: Object.keys(env).sort(), sandboxDenials, testCommands, testsSentTo };
+        return { id: planned.id, ...finished, environment: Object.keys(env).sort(), sandboxDenials, testCommands, testsSentTo, workingCopy, change };
     }
 }

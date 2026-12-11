@@ -12,7 +12,7 @@ export interface Stats {
     /** Of the runs that didn't fail to reach the scenarios' APIs, or fail because the agent did */
     correct: Share;
     networkFailures: number;
-    /** Runs whose agent errored or made no tool calls */
+    /** Runs whose agent errored or made no tool calls, or left a stream that couldn't be read after an error or a timeout */
     agentFailures: number;
     timeouts: number;
     /** Runs whose stream didn't say which model they used */
@@ -44,7 +44,7 @@ const mean = (values: number[]) => values.length > 0 ? sum(values) / values.leng
 /** A run says something about its condition unless the APIs were down, or the agent didn't do the work */
 const saysSomething = ({ record }: Scored) => record.outcome !== 'network-failure' && record.outcome !== 'agent-failure';
 
-const mixOf = ({ record }: Scored) => [ ...record.trace.models ].sort().join(' + ');
+const mixOf = ({ record }: Scored) => [ ...record.trace?.models ?? [] ].sort().join(' + ');
 
 function conventionsOf(runs: Scored[]): Share {
     return { count: sum(runs.map(run => run.conventions.passed)), of: sum(runs.map(run => run.conventions.applicable)) };
@@ -65,7 +65,8 @@ function statsOf(runs: Scored[]): Stats {
         networkFailures: runs.filter(({ record }) => record.outcome === 'network-failure').length,
         agentFailures: runs.filter(({ record }) => record.outcome === 'agent-failure').length,
         timeouts: runs.filter(({ record }) => record.timedOut).length,
-        modelUnreported: runs.filter(({ record }) => record.trace.modelUnreported).length,
+        // a run without a trace, whose stream couldn't be read, reported no model either
+        modelUnreported: runs.filter(({ record }) => record.trace?.modelUnreported ?? true).length,
         conventions: conventionsOf(worked),
         conventionsOfCorrect: conventionsOf(correct),
         loading: loaded.length > 0 ? { count: loaded.filter(({ record }) => record.loading.verdict === 'pass').length, of: loaded.length } : undefined,
@@ -133,7 +134,7 @@ export class Summary {
             '|---|---|---|---|',
             ...agents.flatMap(([ agent, stats ]) => Object.entries(stats.byModel).map(([ model, { runs, correct } ]) => `| ${ agent } | ${ model || '(not reported)' } | ${ runs } | ${ shown(correct) } |`)),
             '',
-            'Runs whose `npm test` couldn\'t reach the scenarios\' APIs are left out of the correctness rate, and counted under network failures; so are runs whose agent errored or made no tool calls, counted under agent failures.',
+            'Runs whose `npm test` couldn\'t reach the scenarios\' APIs are left out of the correctness rate, and counted under network failures; so are runs whose agent errored or made no tool calls, or left a stream that couldn\'t be read after an error or a timeout, counted under agent failures.',
             '',
             `${ this.runs } ${ this.runs === 1 ? 'run' : 'runs' }.`,
             '',

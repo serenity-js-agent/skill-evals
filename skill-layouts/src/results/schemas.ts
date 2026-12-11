@@ -82,20 +82,25 @@ export const RunRecord = z.strictObject({
     agentExitCode: z.int({ error: 'a whole number' }), timedOut: aBoolean, durationMs: aNumber,
     tsc: Exit, test: Exit, testAttempts: aRepeat,
     unreachable: z.array(z.enum(APIS, { error: `one of ${ APIS.join(', ') }` }), { error: 'a list' }),
+    // null for an agent failure whose stream couldn't be read, which says nothing of what the agent did
     trace: z.strictObject({
         agentVersion: aString, models: strings, modelAnswered: aBoolean, modelUnreported: aBoolean,
         autoMode: AutoMode.nullable(),                  // Copilot's choice, with a pin of "auto"
         completedToolCalls: aCount, shellCommands: strings,
         skillReads: z.array(SkillRead, { error: 'a list' }),
-    }, { error: 'an object' }),
+        streamCutOff: aBoolean,                         // the stream's final line was cut off, and left out
+    }, { error: 'an object' }).nullable(),
     usage: Usage,
-    // n/a where the packages shipped no skills, so there was nothing to load
-    loading: z.strictObject({ verdict, why: aString, needed: strings, read: strings, missing: strings }, { error: 'an object' }),
+    // over the skill files the case needs that the packages ship, `needed`, with those they don't in `unshipped`, as
+    // <package>/<skill>/<path>, which the run couldn't have read; n/a where the case needs none, whatever the run
+    // read, where the packages ship none of those it needs, and where the run's stream couldn't be read
+    loading: z.strictObject({ verdict, why: aString, needed: strings, read: strings, missing: strings, unshipped: strings }, { error: 'an object' }),
     verdicts: Verdicts,
     environment: z.strictObject({
         agent: strings,                                 // the names of the variables the agent's environment held, not their values
         checksSandboxed: aBoolean,
         serverRequests: z.strictObject({ agent: aCount, checks: aCount }, { error: 'an object' }),
+        testsSentTo: strings,                           // the hosts other than the local API server the agent's tests were sent to, as in shell.json
     }, { error: 'an object' }),
 }, { error: 'an object' });
 export type RunRecord = z.infer<typeof RunRecord>;

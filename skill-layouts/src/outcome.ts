@@ -1,10 +1,8 @@
-// Whether a run's code works: tsc --noEmit and npm test both pass. When an agent errored or made no tool calls, the
-// project is the untouched template, which passes both, so that run is an agent failure, which the correctness rate
-// leaves out too. When the APIs the scenarios call are down, npm test
-// says nothing about the code, so the run gets an outcome of its own, which the correctness rate leaves out. The log
-// can't tell that apart from a host the agent got wrong, or a scenario that fails for a reason of its own, so after a
-// failed npm test the harness probes the APIs the run's request needs itself, and while a probe fails, waits and runs
-// npm test again. A run is a network failure only when every attempt failed while a probe failed too.
+// Whether a run's code works: tsc --noEmit and npm test both pass. When an agent errored or made no tool calls, tsc and
+// npm test say nothing of what it can do, so that run is an agent failure, which the correctness rate leaves out. The
+// scenarios call the local API server, which the harness probes when npm test fails: one that doesn't answer is the
+// harness's failure, not the run's. network-failure is the outcome the results format keeps for a run whose tests
+// couldn't reach the APIs, which no run gets while they're the local server's.
 
 import { Agent as HttpAgent, get as httpGet } from 'node:http';
 import { Agent as HttpsAgent, get as httpsGet } from 'node:https';
@@ -51,52 +49,28 @@ export async function unreachable(urls: string[], timeoutMs = 10_000): Promise<s
     return urls.filter((_, index) => ! reached[index]);
 }
 
-export interface TestAttempts {
-    /** The last attempt, which the run is scored on */
-    test: CommandResult;
-    attempts: number;
-    /** Every attempt failed while a probe failed too */
-    networkFailure: boolean;
-    /** What the last probe couldn't reach */
-    unreachable: string[];
-}
-
-/** npm test, run again up to `retries` more times, `delayMs` apart, while a probe fails after it fails. */
-export async function testWithRetries({ runTest, probe, wait, retries = 2, delayMs = 30_000 }: {
-    runTest: () => CommandResult,
-    probe: () => Promise<string[]>,
-    wait: (ms: number) => Promise<void>,
-    retries?: number,
-    delayMs?: number,
-}): Promise<TestAttempts> {
-    for (let attempt = 1; ; attempt++) {
-        const test = runTest();
-        if (test.exitCode === 0) {
-            return { test, attempts: attempt, networkFailure: false, unreachable: [] };
-        }
-        const down = await probe();
-        if (down.length === 0 || attempt > retries) {
-            return { test, attempts: attempt, networkFailure: down.length > 0, unreachable: down };
-        }
-        await wait(delayMs);
-    }
-}
-
 /**
- * Why the agent didn't do the run's work, or `undefined` when it did: it exited with an error, or made no tool calls.
- * Either way the project is the untouched template, which compiles and passes its tests, so tsc and npm test can't
- * tell the run from a correct one. An agent that the timeout stopped isn't a failure, unless it never called a tool.
+ * Why the agent didn't do the run's work, or `undefined` when it did, as its stream says: it exited with an error, or
+ * made no tool calls. One that made none left the project as it started, which compiles and passes its tests, so tsc
+ * and npm test can't tell the run from a correct one. An agent that the timeout stopped isn't a failure, unless it
+ * never called a tool. A run whose agent exited with an error, or was stopped, and left a stream that can't be read
+ * is an agent failure too, which run-scoring.ts says why of.
  */
 export function agentFailureOf({ exitCode, timedOut, completedToolCalls }: { exitCode: number, timedOut: boolean, completedToolCalls: number }): string | undefined {
     if (completedToolCalls === 0) {
         return 'the agent made no tool calls';
     }
+    return exitedWithError({ exitCode, timedOut });
+}
+
+/** That the agent exited with an error, or `undefined` when it didn't, or the timeout stopped it */
+export function exitedWithError({ exitCode, timedOut }: { exitCode: number, timedOut: boolean }): string | undefined {
     return exitCode !== 0 && ! timedOut ? `the agent exited with ${ exitCode }` : undefined;
 }
 
 /**
- * The outcome of a run, given its tsc, the npm test it's scored on, whether every attempt failed with the APIs down,
- * and why the agent failed, if it did, which comes first: the run says nothing about the code or the skills.
+ * The outcome of a run, given its tsc, its npm test, whether npm test failed with the APIs down, and why the agent
+ * failed, if it did, which comes first: the run says nothing about the code or the skills.
  */
 export function outcomeOf({ tsc, test, networkFailure, agentFailure }: { tsc: CommandResult, test: CommandResult, networkFailure: boolean, agentFailure?: string }): Outcome {
     if (agentFailure) {

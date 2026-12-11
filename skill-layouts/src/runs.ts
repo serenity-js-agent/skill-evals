@@ -1,6 +1,5 @@
 // What keeps the runs from starting, the model a run used, and how the harness's checks run: sandboxed, in the
-// environment run-environment.ts gives them. check-references runs its checks with these, and the command that runs
-// the specs' cases is to.
+// environment run-environment.ts gives them. check-references and run run their checks with these.
 import { writeFileSync } from 'node:fs';
 
 import { type Agent, credentialProblems, otherProblems } from './agents/index.ts';
@@ -53,6 +52,8 @@ export interface CheckOptions {
     sandboxExec?: string;
     /** The directories the project's code reads and writes, by environment variable, as its project.json names them */
     directories?: Record<string, string>;
+    /** The real path of `cwd`, as the harness resolved it before anything sandboxed ran in it, for the sandbox to open as it is */
+    realDirectory?: string;
 }
 
 /**
@@ -60,9 +61,9 @@ export interface CheckOptions {
  * Throws CommandDidNotStart when the command couldn't start: a spawn error, such as ENOENT or EACCES, or sandbox-exec's
  * refusal. A command its timeout stopped returns a failure, whose log says it timed out.
  */
-export function resultOf(command: string, args: string[], cwd: string, logFile: string, timeoutMinutes: number, { env = process.env, unsandboxed = false, sandboxExec = SANDBOX_EXEC, directories = {} }: CheckOptions = {}): CommandResult {
+export function resultOf(command: string, args: string[], cwd: string, logFile: string, timeoutMinutes: number, { env = process.env, unsandboxed = false, sandboxExec = SANDBOX_EXEC, directories = {}, realDirectory }: CheckOptions = {}): CommandResult {
     const run = RunEnvironment.of(cwd, directories);
-    const [ environment, paths ] = [ run.forChecks(env), run.sandboxPaths(env) ];
+    const [ environment, paths ] = [ run.forChecks(env), run.sandboxPaths(env, realDirectory) ];
     const isSandboxed = ! unsandboxed;
     const done = complete(command, args, {
         cwd, env: environment, timeoutMs: timeoutMinutes * 60_000, maxBuffer: 64 * 1024 * 1024,
