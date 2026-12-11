@@ -29,6 +29,44 @@ another sandbox, such as a coding agent's, so a change to the checks' sandbox al
   the relative links in the Markdown guidance
 - A refactoring changes no behaviour. Show that it doesn't: compare what the code writes, before and after, byte for
   byte, rather than relying on the specs alone
+- A spec restores any global state it changes, such as an environment variable, with `vi.stubEnv` and
+  `vi.unstubAllEnvs`, or in a `finally`, so that a spec that fails doesn't change the ones that run after it
+
+## What the harness must get right
+
+The harness runs agents, and git and the checks, on content it doesn't own, and scores what it finds. These are the
+ways it has gone wrong, each with what keeps it from going wrong again.
+
+- **An evaluation needs positive evidence that what it measures happened**, not only exit codes and the absence of
+  errors. A run whose tests never ran exits 0 and prints no error, as does one whose tests couldn't reach the local API
+  server, or whose sandbox refused the command that runs them. So `run` looks in each run's stream for a shell call
+  that ran the project's tests, counts the requests the local API server got during the run, for a case that names an
+  API, and names the commands each agent's sandbox refused. It fails when the environment kept the tests from running,
+  and reports a run whose agent didn't run them, rather than scoring either as if it had worked
+- **git runs with explicit settings on content the harness doesn't own**, so that only its arguments decide what it
+  does: not a `.git` in the content or around it, nor the configuration or `GIT_*` variables of whoever runs the
+  harness. That means no user or system configuration, no `GIT_*` variables, no hooks or fsmonitor, no attributes,
+  external diffs or textconv, and an explicit `--git-dir` and `--work-tree`, or a repository of the harness's own.
+  Where every file must count, as in a run's diff, ignore rules are off too, and paths are literal. `GIT_SETTINGS` and
+  `gitEnvironment`, in `git.ts`, hold the settings; `gitDirectoryDiff`, in `rules.ts`, diffs with `--git-dir=/dev/null`,
+  and `RunRepository`, in `run-repository.ts`, keeps its repository outside the working copy, and refuses a working copy
+  that already has a `.git`
+- **A walk of a directory says what it does with links and modes**, since Node.js's defaults surprise:
+  `Dirent.isFile()` is false for a link to a file, `readdirSync`'s `recursive` option follows links to directories,
+  and a recursive `cpSync` masks each copied file's mode with the umask, though a single file's copy keeps it. `tree.ts`
+  walks without following links, and `copyTree` copies modes as they were
+- **`String.replace` and `replaceAll` take a callback when the replacement comes from data**, as in
+  `text.replaceAll(from, () => to)`, since in a string replacement `$&`, `$1` and `$$` expand
+- **A check that compares two sides fails when either side is missing something**: it checks both sides against each
+  other, not one side against the other. `problemsWithLinkedSkills`, in `project.ts`, checks that a project links the
+  skills its packages ship and no others, and compares every file that either copy of a skill has
+- **An agent's sandbox is configured explicitly, never left to its defaults**, which change between releases: how it
+  treats the filesystem, such as Kiro's `fsMode` or Copilot's lists of readable and writable paths, the tool
+  directories it may read, the agent's `PATH`, and the run's own `TMPDIR` and `TMPPREFIX`. The `PATH` has only the
+  system's directories and the tools': Node.js stops looking a command up at the first entry a sandbox refuses, with
+  EPERM, so a command installed further along isn't found, and zsh says a command it can't find there is "operation
+  not permitted". zsh's here-documents use `TMPPREFIX` rather than `TMPDIR`. Each agent's adapter, in `agents/`,
+  writes its settings, and `agent-tools.ts` finds the tools
 
 ## How the code is designed
 
@@ -69,12 +107,13 @@ summary, as types that hold their data and the behaviour that uses it. `skill-la
 - **Files the harness reads are validated field by field**, so that a malformed field is reported by its path in the
   file, whichever file it's in: each with a zod schema, such as those in `src/results/schemas.ts`, whose issues
   `src/schemas/problems.ts` reports as the harness's problem lines. Every schema says what it expects as its error,
-  objects and lists too, such as `z.string({ error: 'a string' })` and `z.strictObject({ … }, { error: 'an object' })`,
-  or the line shows zod's own message. In the specs directory's files, an object whose keys are anything and whose
-  values are checked is a `recordOf`, not a `z.record`, which skips a key `__proto__` without checking its value, since
-  the harness uses the file as it read it, not zod's output. They're read as strictly as their schema says, but for
-  `config.json`, which keeps fields it doesn't take, so a file from before a field was removed still reads. Don't make
-  the harness's other files lenient
+  objects and lists too, such as `z.string({ error: 'a string' })` and
+  `z.strictObject({ … }, { error: 'an object' })`, or the line shows zod's own message. In the specs directory's
+  files, an object whose keys are anything and whose values are checked is a `recordOf`, not a `z.record`, which
+  skips a key `__proto__` without checking its value, since the harness uses the file as it read it, not zod's
+  output. They're read as strictly as their schema says, but for `config.json`, which keeps fields it doesn't take, so
+  a file from before a field was removed still reads. Don't make the harness's other files lenient, nor stricter than
+  what the harness does with them needs: check a field for what the harness relies on, not for a format it never uses
 - **Parameter properties aren't allowed**: the TypeScript configuration has `erasableSyntaxOnly`, since Node.js runs
   the sources as they are. Declare each field, and assign it in the constructor
 
