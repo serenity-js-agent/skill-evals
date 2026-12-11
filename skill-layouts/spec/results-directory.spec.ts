@@ -118,7 +118,7 @@ describe('ResultsDirectory', () => {
         expect(() => new ResultsDirectory('/out/b', files).plan()).toThrow("/out/b/plan.json isn't JSON");
     });
 
-    it('says whether a run\'s stream was cut off at its end, and where its tests went other than the local API server', () => {
+    it("says whether a run's stream was cut off at its end, and where its tests went other than the local API server", () => {
         const { streamCutOff: _, ...trace } = record.trace!;
         const { testsSentTo: __, ...environment } = record.environment;
 
@@ -212,8 +212,8 @@ describe('problemsIn', () => {
         const hashes = { request: `sha256:${ 'a'.repeat(64) }`, rules: `sha256:${ 'a'.repeat(64) }` };
 
         expect(problemsIn(Conditions, { ...conditions, specs: { commit: null, cases: { '..': hashes, '': hashes } } }, 'conditions.json')).toEqual([
-            'conditions.json: specs.cases has the key "..", which isn\'t a name, without a slash, and not . or ..',
-            'conditions.json: specs.cases has the key "", which isn\'t a name, without a slash, and not . or ..',
+            `conditions.json: specs.cases has the key "..", which isn't a name, without a slash, and not . or ..`,
+            `conditions.json: specs.cases has the key "", which isn't a name, without a slash, and not . or ..`,
         ]);
         expect(problemsIn(Conditions, { ...conditionsOf({ templateCommit: 'abc', port: 4170 }) }, 'conditions.json'))
             .toEqual([ 'conditions.json: templates["https://github.com/serenity-js/serenity-js-mocha-template"] is "abc", not a commit, as 40 hex digits' ]);
